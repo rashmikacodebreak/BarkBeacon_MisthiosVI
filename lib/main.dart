@@ -7,6 +7,7 @@ import 'firebase_options.dart';
 import 'my_pets_page.dart';
 import 'missing_pets_page.dart';
 import 'pet_map_page.dart';
+import 'nearby_finder_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -416,6 +417,18 @@ class _MainPageState extends State<MainPage> {
   Widget home() => ListView(
     padding: const EdgeInsets.fromLTRB(22, 20, 22, 88),
     children: [
+      Card(
+        child: ListTile(
+          leading: const Icon(Icons.explore_outlined),
+          title: const Text('Nearby Finder'),
+          subtitle: const Text('Compass and Bluetooth distance'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const NearbyFinderPage()),
+          ),
+        ),
+      ),
+      const SizedBox(height: 12),
       Container(
         clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
@@ -452,7 +465,7 @@ class _MainPageState extends State<MainPage> {
                   badge('EVERY DOG HAS A HOME'),
                   const SizedBox(height: 22),
                   const Text(
-                    'Lets help them\nfind their way.',
+                    'Let’s help them\nfind their way.',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 33,
@@ -481,7 +494,7 @@ class _MainPageState extends State<MainPage> {
                     label: Text(
                       savedName.isEmpty
                           ? 'Add my dog'
-                          : 'View my dog\'s profile',
+                          : 'View my dog’s profile',
                     ),
                   ),
                 ],
@@ -658,13 +671,13 @@ class _MainPageState extends State<MainPage> {
                 textCapitalization: TextCapitalization.words,
                 textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(
-                  labelText: 'Dog\'s name *',
+                  labelText: 'Dog’s name *',
                   hintText: 'e.g. Buddy',
                   prefixIcon: Icon(Icons.pets_rounded),
                 ),
                 validator: (value) {
                   if (value == null || value.trim().isEmpty) {
-                    return 'Please enter your dog\'s name.';
+                    return 'Please enter your dog’s name.';
                   }
                   return null;
                 },
@@ -691,7 +704,7 @@ class _MainPageState extends State<MainPage> {
                 textCapitalization: TextCapitalization.sentences,
                 decoration: const InputDecoration(
                   labelText: 'Identifying details (optional)',
-                  hintText: 'Coat colour, collar and unique markingsâ€¦',
+                  hintText: 'Coat colour, collar and unique markings…',
                   alignLabelWithHint: true,
                 ),
               ),
@@ -727,3 +740,4 @@ class _MainPageState extends State<MainPage> {
 //sharaf
 
 //rashmika
+
