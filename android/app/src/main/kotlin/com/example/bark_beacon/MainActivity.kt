@@ -60,13 +60,16 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                         result.error("busy", "Finish the permission prompt first.", null)
                     } else {
                         val request = Pending(call.method, code, result)
-                        val missing = requiredPermissions(request.mode).filter {
-                            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-                        }
+                        val required = requiredPermissions(request.mode)
+                        val missing = required.filterNot(::hasPermission)
                         if (missing.isEmpty()) startRadio(request)
                         else {
                             pending = request
-                            requestPermissions(missing.toTypedArray(), 8103)
+                            // Android requires both location permissions in an upgrade request.
+                            val permissions = if (permission.ACCESS_FINE_LOCATION in missing) {
+                                (missing + permission.ACCESS_COARSE_LOCATION).distinct()
+                            } else missing
+                            requestPermissions(permissions.toTypedArray(), 8103)
                         }
                     }
                 }
@@ -74,6 +77,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             }
         }
     }
+
+    private fun hasPermission(name: String) =
+        checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
 
     private fun requiredPermissions(mode: String): List<String> = buildList {
         if (Build.VERSION.SDK_INT >= 31) {
@@ -91,12 +97,24 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         if (code != 8103) return
         val request = pending ?: return
         pending = null
-        if (!compassOpen || grants.isEmpty() || requiredPermissions(request.mode).any {
-                checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-            }) {
+        if (!compassOpen) {
+            request.result.error("cancelled", "Finder closed.", null)
+            return
+        }
+        val missing = requiredPermissions(request.mode).filterNot(::hasPermission)
+        if (missing.isNotEmpty()) {
+            val location = missing.any {
+                it == permission.ACCESS_FINE_LOCATION || it == permission.ACCESS_COARSE_LOCATION
+            }
+            val nearby = missing.any { it.startsWith("android.permission.BLUETOOTH_") }
+            val needed = when {
+                location && nearby -> "Nearby devices and precise location"
+                location -> "precise location"
+                else -> "Nearby devices"
+            }
             request.result.error(
                 "permission",
-                "Allow Nearby devices and precise location for scanning in Android settings.",
+                "Enable $needed in BarkBeacon’s App info → Permissions, then try again.",
                 null
             )
             return
