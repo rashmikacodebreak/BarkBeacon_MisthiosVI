@@ -3,6 +3,9 @@ package com.example.bark_beacon
 import android.Manifest.permission
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
+import android.os.Vibrator
+import android.os.VibrationEffect
+import android.view.Surface
 import android.bluetooth.le.*
 import android.content.pm.PackageManager
 import android.hardware.Sensor
@@ -23,6 +26,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private val sensors by lazy { getSystemService(SensorManager::class.java) }
     private val rotation = FloatArray(9)
     private val orientation = FloatArray(3)
+    private var navigation: PhoneNavigation? = null
+    private val vibrator by lazy { getSystemService(Vibrator::class.java) }
     private var radioSession = 0
     private var compassOpen = false
     private var resumed = false
@@ -36,6 +41,23 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "bark_beacon/nearby")
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "buzz" -> {
+                    if (resumed && scanStop != null && vibrator?.hasVibrator() == true) {
+                        val pattern = longArrayOf(0, 350, 180, 350)
+                        runCatching {
+                            if (Build.VERSION.SDK_INT >= 26) {
+                                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                            } else {
+                                vibrator?.vibrate(pattern, -1)
+                            }
+                        }
+                    }
+                    result.success(null)
+                }
+                "quiet" -> {
+                    runCatching { vibrator?.cancel() }
+                    result.success(null)
+                }
                 "compass" -> {
                     compassOpen = true
                     result.success(startCompass())
@@ -86,10 +108,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             add(permission.BLUETOOTH_CONNECT)
             add(if (mode == "find") permission.BLUETOOTH_SCAN else permission.BLUETOOTH_ADVERTISE)
         }
-        if (mode == "find") {
-            add(permission.ACCESS_COARSE_LOCATION)
-            add(permission.ACCESS_FINE_LOCATION)
-        }
+        add(permission.ACCESS_COARSE_LOCATION)
+        add(permission.ACCESS_FINE_LOCATION)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, grants: IntArray) {
@@ -101,7 +121,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             request.result.error("cancelled", "Finder closed.", null)
             return
         }
-        val missing = requiredPermissions(request.mode).filterNot(::hasPermission)
+        val missing = requiredPermissions(request.mode).filterNot(::hasPermission).filter {
+            request.mode == "find" || it.startsWith("android.permission.BLUETOOTH_")
+        }
         if (missing.isNotEmpty()) {
             val location = missing.any {
                 it == permission.ACCESS_FINE_LOCATION || it == permission.ACCESS_COARSE_LOCATION
@@ -130,12 +152,19 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         try {
             check(adapter != null) { "Bluetooth LE is unavailable on this phone." }
             check(adapter.isEnabled) { "Turn on Bluetooth and try again." }
+            val nav = PhoneNavigation(this, request.code.toInt()) { event, value ->
+                if (session == radioSession) channel.invokeMethod(event, value)
+            }
+            navigation = nav
+            val canLocate = hasPermission(permission.ACCESS_FINE_LOCATION)
+            if (canLocate) nav.startLocation()
+            else channel.invokeMethod("guide", "Distance only. Allow precise location to share direction.")
             if (request.mode == "find") {
                 val scanner = checkNotNull(adapter.bluetoothLeScanner) { "BLE scanning is unavailable." }
                 val callback = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult) {
                         if (session == radioSession && result.scanRecord?.serviceUuids?.contains(uuid) == true) {
-                            channel.invokeMethod("rssi", result.rssi)
+                            nav.found(result.device, result.rssi)
                         }
                     }
 
@@ -158,11 +187,12 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                         if (session == radioSession) fail("BLE broadcast failed ($errorCode).")
                     }
                 }
+                val connectable = canLocate && nav.openServer()
                 advertiser.startAdvertising(
                     AdvertiseSettings.Builder()
                         .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                         .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                        .setConnectable(false)
+                        .setConnectable(connectable)
                         .build(),
                     AdvertiseData.Builder().addServiceUuid(uuid).build(),
                     callback
@@ -183,6 +213,9 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     private fun stopRadio() {
         radioSession++
+        navigation?.close()
+        navigation = null
+        runCatching { vibrator?.cancel() }
         val stopScanning = scanStop
         val stopAdvertising = advertiseStop
         scanStop = null
@@ -214,6 +247,13 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
         if (!compassOpen || !resumed) return
         SensorManager.getRotationMatrixFromVector(rotation, event.values)
+        val axes = when (windowManager.defaultDisplay.rotation) {
+            Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
+            Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
+            Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
+            else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
+        }
+        SensorManager.remapCoordinateSystem(rotation, axes.first, axes.second, rotation)
         SensorManager.getOrientation(rotation, orientation)
         val degrees = (orientation[0] * 180 / PI + 360) % 360
         channel.invokeMethod("heading", degrees)
