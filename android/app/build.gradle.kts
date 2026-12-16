@@ -50,3 +50,7 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    implementation("androidx.core.uwb:uwb:1.0.0")
+}

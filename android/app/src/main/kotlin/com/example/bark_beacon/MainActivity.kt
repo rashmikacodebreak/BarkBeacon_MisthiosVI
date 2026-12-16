@@ -105,6 +105,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     private fun requiredPermissions(mode: String): List<String> = buildList {
         if (Build.VERSION.SDK_INT >= 31) {
+            if (packageManager.hasSystemFeature("android.hardware.uwb")) add("android.permission.UWB_RANGING")
             add(permission.BLUETOOTH_CONNECT)
             add(if (mode == "find") permission.BLUETOOTH_SCAN else permission.BLUETOOTH_ADVERTISE)
         }
@@ -122,7 +123,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             return
         }
         val missing = requiredPermissions(request.mode).filterNot(::hasPermission).filter {
-            request.mode == "find" || it.startsWith("android.permission.BLUETOOTH_")
+            (request.mode == "find" && it != "android.permission.UWB_RANGING") || it.startsWith("android.permission.BLUETOOTH_")
         }
         if (missing.isNotEmpty()) {
             val location = missing.any {
@@ -152,7 +153,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         try {
             check(adapter != null) { "Bluetooth LE is unavailable on this phone." }
             check(adapter.isEnabled) { "Turn on Bluetooth and try again." }
-            val nav = PhoneNavigation(this, request.code.toInt()) { event, value ->
+            val nav = PhoneNavigation(this, request.code.toInt(), request.mode == "find") { event, value ->
                 if (session == radioSession) channel.invokeMethod(event, value)
             }
             navigation = nav
@@ -261,4 +262,3 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 }
-

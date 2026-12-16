@@ -24,23 +24,27 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
   bool _compassAvailable = true;
   double? _heading;
   double? _target;
-  double? _uncertainty;
+  double? _precisionRange;
+  double? _precisionAngle;
+  Timer? _precisionTimeout;
   double _turns = 0;
   String? _guide;
   Timer? _bearingTimeout;
   Timer? _pulses;
   bool _muted = false;
 
-  double? get _metres => _signal == null
+  double? get _metres => _precisionRange ?? _bluetoothMetres;
+
+  double? get _bluetoothMetres => _signal == null
       ? null
       : math.pow(10, (-59 - _signal!) / 24).clamp(0.2, 100).toDouble();
 
-  bool get _canPoint => _heading != null && _target != null &&
-      _signal != null && _metres! > (_uncertainty ?? double.infinity);
+  bool get _canPoint => _precisionAngle != null ||
+      (_target != null && _heading != null && _signal != null && _compassAvailable);
 
   void _aim() {
-    if (_heading == null || _target == null) return;
-    final desired = (_target! - _heading!) / 360;
+    if (_precisionAngle == null && _heading == null) return;
+    final desired = (_precisionAngle ?? ((_canPoint ? _target! : 0) - _heading!)) / 360;
     _turns += (desired - _turns + 0.5) % 1 - 0.5;
   }
 
@@ -98,6 +102,26 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
           _heading = next;
           _aim();
         });
+      case 'precision':
+        if (_mode != _Mode.find) return;
+        _precisionTimeout?.cancel();
+        final fix = event.arguments as List?;
+        setState(() {
+          _precisionRange = (fix?[0] as num?)?.toDouble();
+          _precisionAngle = (fix?[1] as num?)?.toDouble();
+          _aim();
+        });
+        _syncPulses();
+        if (fix != null) {
+          _precisionTimeout = Timer(const Duration(seconds: 2), () {
+            setState(() {
+              _precisionRange = null;
+              _precisionAngle = null;
+              _aim();
+            });
+            _syncPulses();
+          });
+        }
       case 'guide':
         if (_mode != null) setState(() => _guide = event.arguments as String);
       case 'bearing':
@@ -106,7 +130,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
         final values = event.arguments as List?;
         setState(() {
           _target = (values?[0] as num?)?.toDouble();
-          _uncertainty = (values?[1] as num?)?.toDouble();
+
           if (values != null) _guide = null;
           _aim();
         });
@@ -114,6 +138,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
           _bearingTimeout = Timer(const Duration(seconds: 4), () {
             setState(() {
               _target = null;
+              _aim();
               _guide = 'Waiting for a fresh direction…';
             });
           });
@@ -125,6 +150,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
         setState(() {
           _signal = _signal == null ? sample : _signal! * 0.8 + sample * 0.2;
           _message = null;
+          _aim();
         });
         _syncPulses();
         _signalTimeout?.cancel();
@@ -132,6 +158,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
           setState(() {
             _signal = null;
             _target = null;
+            _aim();
             _message = 'Signal lost. Move closer to the broadcasting phone.';
           });
           _syncPulses();
@@ -144,9 +171,13 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
   void _reset([String? message]) {
     _signalTimeout?.cancel();
     _bearingTimeout?.cancel();
+    _precisionTimeout?.cancel();
     _session++;
     setState(() {
       _mode = null;
+      _precisionRange = null;
+      _precisionAngle = null;
+      _turns = 0;
       _target = null;
       _guide = null;
       _signal = null;
@@ -195,6 +226,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     _signalTimeout?.cancel();
     _bearingTimeout?.cancel();
     _pulses?.cancel();
+    _precisionTimeout?.cancel();
     if (_supported) {
       _channel.setMethodCallHandler(null);
       unawaited(_channel.invokeMethod<void>('close'));
@@ -208,18 +240,22 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     final theme = Theme.of(context);
     final signal = _signal;
     final metres = _metres;
-    final close = metres != null && metres <= 5;
-    final nearby = metres != null && metres <= 10;
+    final proximity = _bluetoothMetres;
+    final close = proximity != null && proximity <= 5;
+    final nearby = proximity != null && proximity <= 10;
+    final compassOnly = !_canPoint && _compassAvailable && _heading != null;
     final accent = close ? const Color(0xFF57E3A2)
         : nearby ? const Color(0xFFFFB500) : const Color(0xFFB3D6FF);
     final distance = metres == null ? '—'
+        : _precisionRange != null ? '${metres.toStringAsFixed(1)} m'
         : metres < 1 ? '< 1 m'
         : metres >= 100 ? '100+ m' : '~${metres.toStringAsFixed(1)} m';
     final aligned = (_turns - _turns.round()).abs() < 15 / 360;
-    final hint = !_compassAvailable ? 'Compass sensor unavailable'
-        : _canPoint ? (aligned ? 'Straight ahead' : _turns % 1 < 0.5 ? 'Turn right' : 'Turn left')
-        : _target != null ? 'Too close for a reliable GPS direction'
-        : _guide ?? 'Waiting for direction…';
+    final delta = (_turns % 1 * 360 + 180) % 360 - 180;
+    final hint = _canPoint
+        ? (aligned ? 'Straight ahead' : delta.abs() > 150 ? 'Turn around' : delta > 0 ? 'Turn right' : 'Turn left')
+        : _precisionRange != null ? 'Hold upright in portrait and slowly turn to find direction.'
+        : _guide ?? (!_compassAvailable ? 'Compass unavailable' : 'Looking for direction…');
     final broadcast = _mode == _Mode.broadcast;
     final finding = _mode == _Mode.find;
 
@@ -249,35 +285,27 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                         style: TextStyle(color: accent, fontWeight: FontWeight.w700, letterSpacing: 2)),
                       const SizedBox(height: 16),
                       SizedBox.square(
-                        dimension: 224,
-                        child: Stack(alignment: Alignment.center, children: [
-                          for (final size in [184.0, 130.0, 76.0])
-                            Container(width: size, height: size,
-                              decoration: BoxDecoration(shape: BoxShape.circle,
-                                border: Border.all(color: accent.withValues(alpha: 0.35)))),
-                          if (_canPoint) ...[
-                            AnimatedRotation(
-                              turns: _turns,
-                              duration: const Duration(milliseconds: 180),
-                              child: Stack(alignment: Alignment.center, children: [
-                                SizedBox.square(dimension: 224,
-                                  child: Align(alignment: Alignment.topCenter,
-                                    child: AnimatedRotation(
-                                      turns: -_turns,
-                                      duration: const Duration(milliseconds: 180),
-                                      child: _logo(accent),
-                                    ))),
-                                Icon(Icons.navigation_rounded, size: 55, color: accent),
-                              ]),
-                            ),
-                          ] else
-                            _logo(accent),
-                        ]),
+                        dimension: 210,
+                        child: Center(child: finding
+                            ? Semantics(label: _canPoint ? hint : compassOnly ? 'Compass pointing to magnetic north' : 'Acquiring direction',
+                                child: Container(width: 164, height: 164,
+                                  decoration: BoxDecoration(shape: BoxShape.circle,
+                                    border: Border.all(color: accent.withValues(alpha: 0.4))),
+                                  alignment: Alignment.center,
+                                  child: _canPoint || compassOnly
+                                      ? AnimatedRotation(turns: _turns,
+                                          duration: const Duration(milliseconds: 140),
+                                          child: Icon(Icons.arrow_upward_rounded, size: 102, color: compassOnly ? Colors.white60 : accent))
+                                      : Icon(Icons.location_searching_rounded, size: 42, color: accent)))
+                            : _logo(accent)),
                       ),
+                      if (finding)
+                        Text(_canPoint ? 'Toward phone' : compassOnly ? 'Compass · Magnetic north' : 'Acquiring direction',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 8),
                       Text(broadcast ? _code.text : distance,
                         style: TextStyle(color: accent, fontSize: 40, fontWeight: FontWeight.bold)),
-                      Text(broadcast ? 'Keep this screen open' : 'Estimated Bluetooth distance',
+                      Text(broadcast ? 'Keep this screen open' : _precisionRange != null ? 'UWB distance' : 'Estimated Bluetooth distance',
                         style: const TextStyle(color: Colors.white70)),
                       if (finding) ...[
                         const SizedBox(height: 16),
@@ -286,11 +314,13 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                           color: accent, backgroundColor: Colors.white12,
                           semanticsLabel: 'Bluetooth signal strength',
                         ),
+                        if (signal != null) Text('Bluetooth signal · ${signal.round()} dBm',
+                          style: const TextStyle(color: Colors.white70)),
                         const SizedBox(height: 16),
-                        Text(signal == null ? 'Searching for the phone…' : hint,
+                        Text(signal == null && !_canPoint && _precisionRange == null ? 'Searching for the phone…' : hint,
                           textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 17)),
                         if (_canPoint)
-                          const Text('Approximate GPS direction · Hold flat',
+                          Text(_precisionAngle != null ? 'UWB direction · Hold upright in portrait' : 'GPS direction · Hold flat',
                             textAlign: TextAlign.center, style: TextStyle(color: Colors.white70)),
                       ],
                     ]),
@@ -362,6 +392,6 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     decoration: BoxDecoration(color: Colors.white, shape: BoxShape.circle,
       border: Border.all(color: accent, width: 3)),
     child: ClipOval(child: Image.asset('assets/images/barkbeacon_icon.png',
-      fit: BoxFit.contain, semanticLabel: _canPoint ? 'Direction of the other phone' : 'BarkBeacon')),
+      fit: BoxFit.contain, semanticLabel: 'BarkBeacon')),
   );
 }

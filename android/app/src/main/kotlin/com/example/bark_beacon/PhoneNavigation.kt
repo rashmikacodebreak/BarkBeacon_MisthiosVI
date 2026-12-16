@@ -20,12 +20,29 @@ import java.util.UUID
 internal class PhoneNavigation(
     private val activity: Activity,
     private val code: Int,
+    private val finder: Boolean,
     private val emit: (String, Any?) -> Unit
 ) : LocationListener {
     private val handler = Handler(Looper.getMainLooper())
     private val locations = activity.getSystemService(LocationManager::class.java)
     private val serviceId = UUID.fromString("442ba620-b989-44af-8c83-9ee0dec74721")
     private val positionId = UUID.fromString("442ba621-b989-44af-8c83-9ee0dec74721")
+    private val rangingId = UUID.fromString("442ba622-b989-44af-8c83-9ee0dec74721")
+    private var ranger: PrecisionRanger? = null
+    private var rangingChar: BluetoothGattCharacteristic? = null
+    private var remoteOffer: ByteArray? = null
+    private var pendingRequest: ByteArray? = null
+    private var triedPrecision = false
+
+    private fun preparePrecision() {
+        if (ranger == null && android.os.Build.VERSION.SDK_INT >= 31 &&
+            activity.packageManager.hasSystemFeature("android.hardware.uwb") &&
+            activity.checkSelfPermission("android.permission.UWB_RANGING") ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            ranger = PrecisionRanger(activity, finder) { emit("precision", it) }
+        }
+    }
+
     private var stopped = false
     private var fix: Location? = null
     private var server: BluetoothGattServer? = null
@@ -74,6 +91,9 @@ internal class PhoneNavigation(
                 positionId, BluetoothGattCharacteristic.PROPERTY_READ,
                 BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED
             ))
+            service.addCharacteristic(BluetoothGattCharacteristic(rangingId,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE,
+                BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED or BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED))
             gatt.addService(service)
         }.getOrDefault(false).also {
             if (!it) hint("Only Bluetooth distance is available on this phone.")
@@ -89,6 +109,7 @@ internal class PhoneNavigation(
             .setPositiveButton("Share") { _, _ ->
                 if (!stopped) {
                     approved = device
+                    preparePrecision()
                     hint("Sharing location with $name while this screen is open.")
                 }
             }
@@ -102,6 +123,31 @@ internal class PhoneNavigation(
     }
 
     private val serverEvents = object : BluetoothGattServerCallback() {
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            handler.post {
+                if (!stopped && newState == BluetoothProfile.STATE_DISCONNECTED && device == approved) {
+                    ranger?.close()
+                    ranger = null
+                    approved = null
+                    hint("Waiting for the paired finder to reconnect.")
+                }
+            }
+        }
+
+        override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int,
+            characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean, responseNeeded: Boolean,
+            offset: Int, value: ByteArray) {
+            val request = value.clone()
+            handler.post {
+                val peer = ranger
+                val accepted = !stopped && device == approved && !preparedWrite && offset == 0 &&
+                    device.bondState == BluetoothDevice.BOND_BONDED && characteristic.uuid == rangingId &&
+                    peer != null && runCatching { peer.start(request, peer.offer(), code) }.getOrDefault(false)
+                if (responseNeeded) runCatching { server?.sendResponse(device, requestId,
+                    if (accepted) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) }
+            }
+        }
+
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
             if (status != BluetoothGatt.GATT_SUCCESS) handler.post {
                 if (!stopped) hint("Location sharing unavailable. Bluetooth distance is active.")
@@ -115,6 +161,11 @@ internal class PhoneNavigation(
                 val gatt = server ?: return@post
                 if (stopped) return@post
                 runCatching {
+                    if (characteristic.uuid == rangingId && offset == 0 && device == approved &&
+                        device.bondState == BluetoothDevice.BOND_BONDED) {
+                        gatt.sendResponse(device, id, BluetoothGatt.GATT_SUCCESS, 0, ranger?.offer() ?: byteArrayOf(0))
+                        return@runCatching
+                    }
                     if (offset != 0 || characteristic.uuid != positionId ||
                         device.bondState != BluetoothDevice.BOND_BONDED) {
                         gatt.sendResponse(device, id, BluetoothGatt.GATT_FAILURE, offset, null)
@@ -159,6 +210,13 @@ internal class PhoneNavigation(
         val old = client
         client = null
         position = null
+        ranger?.close()
+        ranger = null
+        rangingChar = null
+        remoteOffer = null
+        pendingRequest = null
+        triedPrecision = false
+        if (finder && !stopped) emit("precision", null)
         reading = false
         runCatching { old?.disconnect() }
         runCatching { old?.close() }
@@ -202,6 +260,8 @@ internal class PhoneNavigation(
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             dispatch(gatt) {
+                rangingChar = gatt.getService(serviceId)?.getCharacteristic(rangingId)
+                if (rangingChar != null) preparePrecision()
                 position = gatt.getService(serviceId)?.getCharacteristic(positionId)
                 if (status != BluetoothGatt.GATT_SUCCESS || position == null) disconnect()
             }
@@ -217,18 +277,55 @@ internal class PhoneNavigation(
             }
         }
 
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            dispatch(gatt) {
+                reading = false
+                val request = pendingRequest
+                val offer = remoteOffer
+                if (status == BluetoothGatt.GATT_SUCCESS && request != null && offer != null) {
+                    ranger?.start(request, offer, code)
+                }
+                pendingRequest = null
+                remoteOffer = null
+            }
+        }
+
         @Deprecated("Older Android callback")
         override fun onCharacteristicRead(
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int
         ) {
             val bytes = characteristic.value?.clone() ?: byteArrayOf()
-            dispatch(gatt) { received(bytes, status) }
+            dispatch(gatt) { handleRead(gatt, characteristic.uuid, bytes, status) }
         }
 
         override fun onCharacteristicRead(
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int
         ) {
-            dispatch(gatt) { received(value, status) }
+            dispatch(gatt) { handleRead(gatt, characteristic.uuid, value, status) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleRead(gatt: BluetoothGatt, uuid: UUID, bytes: ByteArray, status: Int) {
+        reading = false
+        if (uuid == rangingId) {
+            if (status == BluetoothGatt.GATT_SUCCESS && bytes.contentEquals(byteArrayOf(1))) return
+            triedPrecision = true
+            val control = rangingChar ?: return
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            val request = ranger?.makeRequest(bytes, code) ?: return
+            control.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            control.value = request
+            remoteOffer = bytes.clone()
+            pendingRequest = request
+            reading = gatt.writeCharacteristic(control)
+            return
+        }
+        received(bytes, status)
+        val approvedReply = bytes.contentEquals(byteArrayOf(1)) ||
+            (bytes.size == 16 && ByteBuffer.wrap(bytes).int == code)
+        if (status == BluetoothGatt.GATT_SUCCESS && approvedReply && !triedPrecision && ranger?.ready == true) {
+            rangingChar?.let { reading = gatt.readCharacteristic(it) }
         }
     }
 
@@ -260,7 +357,7 @@ internal class PhoneNavigation(
         val separation = here.distanceTo(there)
         if (!uncertainty.isFinite() || there.accuracy <= 0 || separation <= uncertainty) {
             emit("bearing", null)
-            hint("GPS can’t separate the phones. Follow the distance and color.")
+            hint("Bearing unavailable this close. Follow the proximity color and vibration.")
             return
         }
         val field = GeomagneticField(here.latitude.toFloat(), here.longitude.toFloat(),
@@ -282,4 +379,3 @@ internal class PhoneNavigation(
         server = null
     }
 }
-
