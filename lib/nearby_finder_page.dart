@@ -39,14 +39,49 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
       ? null
       : math.pow(10, (-59 - _signal!) / 24).clamp(0.2, 100).toDouble();
 
-  bool get _canPoint => _precisionAngle != null ||
-      (_target != null && _heading != null && _signal != null && _compassAvailable);
+  String? _capability;
+  bool _upright = false;
+  bool _flat = false;
+  Timer? _poseTimeout;
+  bool get _usingUwb => _precisionAngle != null && _upright;
+  bool get _gpsUsable => _target != null && (_metres ?? 0) > 5;
+  bool get _canPoint =>
+      _mode == _Mode.find &&
+      (_usingUwb ||
+          (_gpsUsable && _heading != null && _flat && _compassAvailable));
 
   void _aim() {
-    if (_precisionAngle == null && _heading == null) return;
-    final desired = (_precisionAngle ?? ((_canPoint ? _target! : 0) - _heading!)) / 360;
+    if (!_canPoint) return;
+    final desired = (_usingUwb ? _precisionAngle! : _target! - _heading!) / 360;
     _turns += (desired - _turns + 0.5) % 1 - 0.5;
   }
+
+  String get _guidance {
+    if (_gpsUsable && _precisionAngle == null) {
+      if (!_compassAvailable) return 'Compass unavailable on this phone.';
+      return _flat
+          ? 'Move away from magnets and calibrate the compass.'
+          : 'Hold the phone flat for GPS direction.';
+    }
+    if (_precisionAngle != null || _capability == 'ranging') {
+      return _upright
+          ? 'Turn slowly to look for the other phone.'
+          : 'Hold upright in portrait with the back facing the other phone.';
+    }
+    if (_capability == 'preparing') return 'Starting precision finding…';
+    if (_capability != null && (_metres ?? 100) <= 5) {
+      return 'You’re close. Follow the distance as you move.';
+    }
+    return _guide ?? 'Looking for direction…';
+  }
+
+  String? get _detail => switch (_capability) {
+    'local' => 'UWB unavailable on this phone',
+    'peer' => 'UWB unavailable on the broadcasting phone',
+    'rangeOnly' => 'This finder supports UWB distance only',
+    'failed' => 'UWB could not start. Restart both sessions to retry.',
+    _ => null,
+  };
 
   Future<void> _haptic(String method) async {
     try {
@@ -69,6 +104,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
       unawaited(_haptic('quiet'));
     }
   }
+
   double? _signal;
   int _session = 0;
 
@@ -97,11 +133,27 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     if (!mounted) return;
     switch (event.method) {
       case 'heading':
-        final next = (event.arguments as num).toDouble();
+        if (_mode != _Mode.find) return;
+        final pose = event.arguments as List;
+        final next = (pose[0] as num).toDouble();
+        _poseTimeout?.cancel();
         setState(() {
-          _heading = next;
+          _heading = pose[3] == true && next.isFinite ? next : null;
+          _flat = (pose[1] as num) > 0.78;
+          _upright = (pose[2] as num) > 0.78;
           _aim();
         });
+        _poseTimeout = Timer(const Duration(seconds: 2), () {
+          setState(() {
+            _heading = null;
+            _flat = false;
+            _upright = false;
+          });
+        });
+        case 'capability':
+  if (_mode == _Mode.find) {
+    setState(() => _capability = event.arguments as String?);
+  }
       case 'precision':
         if (_mode != _Mode.find) return;
         _precisionTimeout?.cancel();
@@ -159,7 +211,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
             _signal = null;
             _target = null;
             _aim();
-            _message = 'Signal lost. Move closer to the broadcasting phone.';
+            _message = null;
           });
           _syncPulses();
         });
@@ -170,11 +222,16 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
 
   void _reset([String? message]) {
     _signalTimeout?.cancel();
+    _poseTimeout?.cancel();
     _bearingTimeout?.cancel();
     _precisionTimeout?.cancel();
     _session++;
     setState(() {
       _mode = null;
+      _capability = null;
+      _heading = null;
+      _flat = false;
+      _upright = false;
       _precisionRange = null;
       _precisionAngle = null;
       _turns = 0;
@@ -224,6 +281,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
   @override
   void dispose() {
     _signalTimeout?.cancel();
+    _poseTimeout?.cancel();
     _bearingTimeout?.cancel();
     _pulses?.cancel();
     _precisionTimeout?.cancel();
@@ -240,22 +298,34 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     final theme = Theme.of(context);
     final signal = _signal;
     final metres = _metres;
-    final proximity = _bluetoothMetres;
+    final proximity = metres;
     final close = proximity != null && proximity <= 5;
     final nearby = proximity != null && proximity <= 10;
-    final compassOnly = !_canPoint && _compassAvailable && _heading != null;
-    final accent = close ? const Color(0xFF57E3A2)
-        : nearby ? const Color(0xFFFFB500) : const Color(0xFFB3D6FF);
-    final distance = metres == null ? '—'
-        : _precisionRange != null ? '${metres.toStringAsFixed(1)} m'
-        : metres < 1 ? '< 1 m'
-        : metres >= 100 ? '100+ m' : '~${metres.toStringAsFixed(1)} m';
+    final accent = close
+        ? const Color(0xFF57E3A2)
+        : nearby
+        ? const Color(0xFFFFB500)
+        : const Color(0xFFB3D6FF);
+    final distance = metres == null
+        ? '—'
+        : _precisionRange != null
+        ? '${metres.toStringAsFixed(1)} m'
+        : metres < 1
+        ? '< 1 m'
+        : metres >= 100
+        ? '100+ m'
+        : '~${metres.toStringAsFixed(1)} m';
     final aligned = (_turns - _turns.round()).abs() < 15 / 360;
     final delta = (_turns % 1 * 360 + 180) % 360 - 180;
     final hint = _canPoint
-        ? (aligned ? 'Straight ahead' : delta.abs() > 150 ? 'Turn around' : delta > 0 ? 'Turn right' : 'Turn left')
-        : _precisionRange != null ? 'Hold upright in portrait and slowly turn to find direction.'
-        : _guide ?? (!_compassAvailable ? 'Compass unavailable' : 'Looking for direction…');
+        ? (aligned
+              ? 'Straight ahead'
+              : delta.abs() > 150
+              ? 'Turn around'
+              : delta > 0
+              ? 'Turn right'
+              : 'Turn left')
+        : _guidance;
     final broadcast = _mode == _Mode.broadcast;
     final finding = _mode == _Mode.find;
 
@@ -273,61 +343,148 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                 else ...[
                   AnimatedContainer(
                     duration: const Duration(milliseconds: 300),
-                    padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 12),
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 22,
+                      horizontal: 12,
+                    ),
                     decoration: BoxDecoration(
-                      color: close ? const Color(0xFF073C33)
-                          : nearby ? const Color(0xFF432B0A) : const Color(0xFF071E3E),
+                      color: close
+                          ? const Color(0xFF073C33)
+                          : nearby
+                          ? const Color(0xFF432B0A)
+                          : const Color(0xFF071E3E),
                       borderRadius: BorderRadius.circular(28),
                     ),
-                    child: Column(children: [
-                      Text(broadcast ? 'YOUR CODE' : close ? 'VERY CLOSE'
-                          : nearby ? 'NEARBY' : finding ? 'FINDING PHONE' : 'NEARBY FINDER',
-                        style: TextStyle(color: accent, fontWeight: FontWeight.w700, letterSpacing: 2)),
-                      const SizedBox(height: 16),
-                      SizedBox.square(
-                        dimension: 210,
-                        child: Center(child: finding
-                            ? Semantics(label: _canPoint ? hint : compassOnly ? 'Compass pointing to magnetic north' : 'Acquiring direction',
-                                child: Container(width: 164, height: 164,
-                                  decoration: BoxDecoration(shape: BoxShape.circle,
-                                    border: Border.all(color: accent.withValues(alpha: 0.4))),
-                                  alignment: Alignment.center,
-                                  child: _canPoint || compassOnly
-                                      ? AnimatedRotation(turns: _turns,
-                                          duration: const Duration(milliseconds: 140),
-                                          child: Icon(Icons.arrow_upward_rounded, size: 102, color: compassOnly ? Colors.white60 : accent))
-                                      : Icon(Icons.location_searching_rounded, size: 42, color: accent)))
-                            : _logo(accent)),
-                      ),
-                      if (finding)
-                        Text(_canPoint ? 'Toward phone' : compassOnly ? 'Compass · Magnetic north' : 'Acquiring direction',
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                      const SizedBox(height: 8),
-                      Text(broadcast ? _code.text : distance,
-                        style: TextStyle(color: accent, fontSize: 40, fontWeight: FontWeight.bold)),
-                      Text(broadcast ? 'Keep this screen open' : _precisionRange != null ? 'UWB distance' : 'Estimated Bluetooth distance',
-                        style: const TextStyle(color: Colors.white70)),
-                      if (finding) ...[
-                        const SizedBox(height: 16),
-                        LinearProgressIndicator(
-                          value: signal == null ? 0 : ((signal + 95) / 50).clamp(0.0, 1.0).toDouble(),
-                          color: accent, backgroundColor: Colors.white12,
-                          semanticsLabel: 'Bluetooth signal strength',
+                    child: Column(
+                      children: [
+                        Text(
+                          broadcast
+                              ? 'YOUR CODE'
+                              : close
+                              ? 'VERY CLOSE'
+                              : nearby
+                              ? 'NEARBY'
+                              : finding
+                              ? 'FINDING PHONE'
+                              : 'NEARBY FINDER',
+                          style: TextStyle(
+                            color: accent,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 2,
+                          ),
                         ),
-                        if (signal != null) Text('Bluetooth signal · ${signal.round()} dBm',
-                          style: const TextStyle(color: Colors.white70)),
                         const SizedBox(height: 16),
-                        Text(signal == null && !_canPoint && _precisionRange == null ? 'Searching for the phone…' : hint,
-                          textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 17)),
-                        if (_canPoint)
-                          Text(_precisionAngle != null ? 'UWB direction · Hold upright in portrait' : 'GPS direction · Hold flat',
-                            textAlign: TextAlign.center, style: TextStyle(color: Colors.white70)),
+                        SizedBox.square(
+                          dimension: 210,
+                          child: Center(
+                            child: finding
+                                ? Semantics(
+                                    label: _canPoint ? hint : 'Distance only',
+                                    child: Container(
+                                      width: 164,
+                                      height: 164,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: accent.withValues(alpha: 0.4),
+                                        ),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: _canPoint
+                                          ? AnimatedRotation(
+                                              turns: _turns,
+                                              duration: const Duration(
+                                                milliseconds: 140,
+                                              ),
+                                              child: Icon(
+                                                Icons.arrow_upward_rounded,
+                                                size: 102,
+                                                color: accent,
+                                              ),
+                                            )
+                                          : Icon(
+                                              Icons.location_searching_rounded,
+                                              size: 42,
+                                              color: accent,
+                                            ),
+                                    ),
+                                  )
+                                : _logo(accent),
+                          ),
+                        ),
+                        if (finding)
+                          Text(
+                            _canPoint
+                                ? 'Toward phone'
+                                : metres == null
+                                ? 'Searching'
+                                : 'Distance only',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        const SizedBox(height: 8),
+                        if (_mode != null)
+                          Text(
+                            broadcast ? _code.text : distance,
+                            style: TextStyle(
+                              color: accent,
+                              fontSize: 40,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        if (broadcast || metres != null)
+                          Text(
+                            broadcast
+                                ? 'Keep this screen open'
+                                : _precisionRange != null
+                                ? 'UWB distance'
+                                : 'Estimated distance',
+                            style: const TextStyle(color: Colors.white70),
+                          ),
+                        if (finding) ...[
+                          const SizedBox(height: 16),
+                          Text(
+                            signal == null &&
+                                    !_canPoint &&
+                                    _precisionRange == null
+                                ? 'Searching for the phone…'
+                                : hint,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 17,
+                            ),
+                          ),
+                          if (!_canPoint && _detail != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Text(
+                                _detail!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: Colors.white70),
+                              ),
+                            ),
+                          if (_canPoint)
+                            Text(
+                              _usingUwb
+                                  ? 'UWB direction · Hold upright in portrait'
+                                  : 'GPS direction · Hold flat',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.white70),
+                            ),
+                        ],
                       ],
-                    ]),
+                    ),
                   ),
                   if (broadcast)
-                    Padding(padding: const EdgeInsets.only(top: 16),
-                      child: Text(_guide ?? 'Enter this code on the paired finder phone. Approve Share here to send your live location.')),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 16),
+                      child: Text(
+                        _guide ?? 'Enter this code on the paired finder phone. Approve Share here to send your live location.',
+                      ),
+                    ),
                   if (finding)
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
@@ -339,8 +496,12 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                       },
                     ),
                   if (_mode == null)
-                    const Padding(padding: EdgeInsets.only(top: 16),
-                      child: Text('For direction, pair both phones in Bluetooth settings and turn on Location. Only the broadcasting phone shares its position after approval.')),
+                    const Padding(
+                      padding: EdgeInsets.only(top: 16),
+                      child: Text(
+                        'Pair the phones in Bluetooth settings first. Choose the broadcaster by name when prompted, then tap Share on that phone. Close-range direction requires compatible UWB on both phones.',
+                      ),
+                    ),
                   if (_message != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 12),
@@ -388,10 +549,20 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
   }
 
   Widget _logo(Color accent) => Container(
-    width: 48, height: 48, padding: const EdgeInsets.all(3),
-    decoration: BoxDecoration(color: Colors.white, shape: BoxShape.circle,
-      border: Border.all(color: accent, width: 3)),
-    child: ClipOval(child: Image.asset('assets/images/barkbeacon_icon.png',
-      fit: BoxFit.contain, semanticLabel: 'BarkBeacon')),
+    width: 48,
+    height: 48,
+    padding: const EdgeInsets.all(3),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      shape: BoxShape.circle,
+      border: Border.all(color: accent, width: 3),
+    ),
+    child: ClipOval(
+      child: Image.asset(
+        'assets/images/barkbeacon_icon.png',
+        fit: BoxFit.contain,
+        semanticLabel: 'BarkBeacon',
+      ),
+    ),
   );
 }

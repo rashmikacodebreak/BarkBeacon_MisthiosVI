@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.collect
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 
-/** Negotiated over the existing bonded, encrypted GATT link after Share is approved. */
+/** Negotiated over the existing bonded, encrypted Bluetooth link after Share is approved. */
 internal class PrecisionRanger(private val activity: Activity, private val finder: Boolean,
                                private val report: (Any?) -> Unit) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -40,9 +40,10 @@ internal class PrecisionRanger(private val activity: Activity, private val finde
         }
     }
 
+    val hasAngle get() = session?.rangingCapabilities?.isAzimuthalAngleSupported == true
     val ready get() = session != null && !started
 
-    // All packets fit the baseline GATT MTU. Only the approved finder can read the session key.
+    // Only the approved finder can read the session key.
     fun offer(): ByteArray = session?.takeIf { !started }?.let { it.localAddress.address + key }
         ?: byteArrayOf(if (preparing) 1 else 0)
 
@@ -77,7 +78,7 @@ internal class PrecisionRanger(private val activity: Activity, private val finde
                             val range = p.distance?.value?.takeIf { it.isFinite() && it >= 0 }
                             // Raw azimuth is relative to the rear antenna in natural orientation.
                             val angle = p.azimuth?.value?.takeIf {
-                                it.isFinite() && it in -180f..180f &&
+                                it.isFinite() && it in -90f..90f && local.rangingCapabilities.isAzimuthalAngleSupported &&
                                     activity.windowManager.defaultDisplay.rotation == Surface.ROTATION_0
                             }
                             report(listOf(range?.toDouble(), angle?.toDouble()))
@@ -99,7 +100,7 @@ internal class PrecisionRanger(private val activity: Activity, private val finde
 
     fun close() {
         scope.cancel()
-        runCatching { manager?.close() }
+        manager = null
         key.fill(0)
         session = null
     }
