@@ -7,6 +7,7 @@ import 'firebase_options.dart';
 import 'my_pets_page.dart';
 import 'missing_pets_page.dart';
 import 'pet_map_page.dart';
+import 'nearby_finder_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -416,6 +417,19 @@ class _MainPageState extends State<MainPage> {
   Widget home() => ListView(
     padding: const EdgeInsets.fromLTRB(22, 20, 22, 88),
     children: [
+      FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor: _brandOrange,
+          foregroundColor: _brandNavy,
+          minimumSize: const Size(0, 54),
+        ),
+        onPressed: () => Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const NearbyFinderPage()),
+        ),
+        icon: const Icon(Icons.near_me_outlined),
+        label: const Text('Nearby Finder'),
+      ),
+      const SizedBox(height: 16),
       Container(
         clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(

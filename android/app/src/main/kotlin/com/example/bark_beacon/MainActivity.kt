@@ -159,7 +159,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             navigation = nav
             val canLocate = hasPermission(permission.ACCESS_FINE_LOCATION)
             if (canLocate) nav.startLocation()
-            else channel.invokeMethod("guide", "Distance only. Allow precise location to share direction.")
+            else channel.invokeMethod("guide", "Allow precise location for outdoor GPS guidance.")
             if (request.mode == "find") {
                 val scanner = checkNotNull(adapter.bluetoothLeScanner) { "BLE scanning is unavailable." }
                 val callback = object : ScanCallback() {
@@ -188,12 +188,12 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                         if (session == radioSession) fail("BLE broadcast failed ($errorCode).")
                     }
                 }
-                val connectable = canLocate && nav.openServer()
+                nav.openServer()
                 advertiser.startAdvertising(
                     AdvertiseSettings.Builder()
                         .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                         .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-                        .setConnectable(connectable)
+                        .setConnectable(false)
                         .build(),
                     AdvertiseData.Builder().addServiceUuid(uuid).build(),
                     callback
@@ -257,7 +257,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         SensorManager.remapCoordinateSystem(rotation, axes.first, axes.second, rotation)
         SensorManager.getOrientation(rotation, orientation)
         val degrees = (orientation[0] * 180 / PI + 360) % 360
-        channel.invokeMethod("heading", degrees)
+        channel.invokeMethod("heading", listOf(degrees, rotation[8].toDouble(), rotation[7].toDouble(), event.accuracy != SensorManager.SENSOR_STATUS_UNRELIABLE))
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
