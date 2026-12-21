@@ -19,6 +19,8 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.util.UUID
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 @SuppressLint("MissingPermission")
 class MainActivity : FlutterActivity(), SensorEventListener {
@@ -30,10 +32,12 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     private val vibrator by lazy { getSystemService(Vibrator::class.java) }
     private var radioSession = 0
     private var compassOpen = false
+    private var lastMotion = 0L
+    private val calibration by lazy { getSharedPreferences("finder", MODE_PRIVATE) }
     private var resumed = false
     private var scanStop: (() -> Unit)? = null
     private var advertiseStop: (() -> Unit)? = null
-    private data class Pending(val mode: String, val code: String, val result: MethodChannel.Result)
+    private data class Pending(val mode: String, val code: String, val outdoor: Boolean, val result: MethodChannel.Result)
     private var pending: Pending? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
@@ -41,6 +45,23 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "bark_beacon/nearby")
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "readCalibration" -> {
+                    result.success(if (calibration.contains("near")) listOf(
+                        calibration.getFloat("near", 0f).toDouble(),
+                        calibration.getFloat("far", 0f).toDouble()
+                    ) else null)
+                }
+                "saveCalibration" -> {
+                    val near = call.argument<Double>("near")
+                    val far = call.argument<Double>("far")
+                    if (near == null || far == null) {
+                        result.error("calibration", "Try again.", null)
+                    } else {
+                        calibration.edit().putFloat("near", near.toFloat())
+                            .putFloat("far", far.toFloat()).apply()
+                        result.success(null)
+                    }
+                }
                 "buzz" -> {
                     if (resumed && scanStop != null && vibrator?.hasVibrator() == true) {
                         val pattern = longArrayOf(0, 350, 180, 350)
@@ -81,7 +102,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     } else if (pending != null) {
                         result.error("busy", "Finish the permission prompt first.", null)
                     } else {
-                        val request = Pending(call.method, code, result)
+                        val request = Pending(call.method, code, call.argument<Boolean>("outdoor") == true, result)
                         val required = requiredPermissions(request.mode)
                         val missing = required.filterNot(::hasPermission)
                         if (missing.isEmpty()) startRadio(request)
@@ -105,7 +126,6 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     private fun requiredPermissions(mode: String): List<String> = buildList {
         if (Build.VERSION.SDK_INT >= 31) {
-            if (packageManager.hasSystemFeature("android.hardware.uwb")) add("android.permission.UWB_RANGING")
             add(permission.BLUETOOTH_CONNECT)
             add(if (mode == "find") permission.BLUETOOTH_SCAN else permission.BLUETOOTH_ADVERTISE)
         }
@@ -123,7 +143,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
             return
         }
         val missing = requiredPermissions(request.mode).filterNot(::hasPermission).filter {
-            (request.mode == "find" && it != "android.permission.UWB_RANGING") || it.startsWith("android.permission.BLUETOOTH_")
+            request.mode == "find" || it.startsWith("android.permission.BLUETOOTH_")
         }
         if (missing.isNotEmpty()) {
             val location = missing.any {
@@ -151,26 +171,26 @@ class MainActivity : FlutterActivity(), SensorEventListener {
         val uuid = ParcelUuid(UUID.nameUUIDFromBytes("barkbeacon-nearby:${request.code}".toByteArray()))
         val adapter = getSystemService(BluetoothManager::class.java)?.adapter
         try {
-            check(adapter != null) { "Bluetooth LE is unavailable on this phone." }
+            check(adapter != null) { "This phone can’t use Nearby Finder." }
             check(adapter.isEnabled) { "Turn on Bluetooth and try again." }
             val nav = PhoneNavigation(this, request.code.toInt(), request.mode == "find") { event, value ->
                 if (session == radioSession) channel.invokeMethod(event, value)
             }
             navigation = nav
             val canLocate = hasPermission(permission.ACCESS_FINE_LOCATION)
-            if (canLocate) nav.startLocation()
-            else channel.invokeMethod("guide", "Allow precise location for outdoor GPS guidance.")
+            if (request.mode == "find" && request.outdoor && canLocate) nav.startLocation()
             if (request.mode == "find") {
-                val scanner = checkNotNull(adapter.bluetoothLeScanner) { "BLE scanning is unavailable." }
+                val scanner = checkNotNull(adapter.bluetoothLeScanner) { "Bluetooth search is unavailable." }
                 val callback = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult) {
                         if (session == radioSession && result.scanRecord?.serviceUuids?.contains(uuid) == true) {
-                            nav.found(result.device, result.rssi)
+                            if (request.outdoor) nav.found(result.device, result.rssi)
+                            else channel.invokeMethod("rssi", result.rssi)
                         }
                     }
 
                     override fun onScanFailed(errorCode: Int) {
-                        if (session == radioSession) fail("BLE scan failed ($errorCode). Wait a moment and retry.")
+                        if (session == radioSession) fail("Couldn’t search. Wait a moment and try again.")
                     }
                 }
                 scanner.startScan(
@@ -181,11 +201,11 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 scanStop = { scanner.stopScan(callback) }
             } else {
                 val advertiser = checkNotNull(adapter.bluetoothLeAdvertiser) {
-                    "This phone cannot broadcast over BLE. Try it as the finder."
+                    "Use this phone to search instead."
                 }
                 val callback = object : AdvertiseCallback() {
                     override fun onStartFailure(errorCode: Int) {
-                        if (session == radioSession) fail("BLE broadcast failed ($errorCode).")
+                        if (session == radioSession) fail("Couldn’t share the signal. Try again.")
                     }
                 }
                 nav.openServer()
@@ -226,7 +246,13 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     }
 
     private fun startCompass(): Boolean {
-        val sensor = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) ?: return false
+        lastMotion = 0L
+        sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+            sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+        val sensor = sensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            ?: sensors.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
+            ?: return false
         return sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
     }
 
@@ -247,6 +273,16 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent) {
         if (!compassOpen || !resumed) return
+        if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+            // A motion gate, not a distance or step count. Ignore small hand tremors.
+            val (x, y, z) = event.values
+            val acceleration = abs(sqrt(x*x + y*y + z*z) - SensorManager.GRAVITY_EARTH)
+            if (scanStop != null && acceleration > 1.1f && event.timestamp - lastMotion > 250_000_000L) {
+                lastMotion = event.timestamp
+                channel.invokeMethod("motion", null)
+            }
+            return
+        }
         SensorManager.getRotationMatrixFromVector(rotation, event.values)
         val axes = when (windowManager.defaultDisplay.rotation) {
             Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X

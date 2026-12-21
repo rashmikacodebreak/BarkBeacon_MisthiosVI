@@ -52,6 +52,5 @@ flutter {
 }
 
 dependencies {
-    implementation("androidx.core.uwb:uwb:1.0.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
-

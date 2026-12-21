@@ -222,6 +222,10 @@ class _MainPageState extends State<MainPage> {
       if (!mounted) return;
 
       setState(() {
+        name.clear();
+        breed.clear();
+        details.clear();
+        page = 0;
         savedName = petName;
         savedBreed = petBreed;
         savedDetails = petDetails;
@@ -237,13 +241,14 @@ class _MainPageState extends State<MainPage> {
           ),
         );
     } catch (error) {
+      debugPrint('Profile save failed: $error');
       if (!mounted) return;
 
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text('Could not save: $error'),
+            content: Text('Couldn’t save your dog. Try again.'),
             behavior: SnackBarBehavior.floating,
             backgroundColor: colors.error,
           ),
@@ -270,23 +275,6 @@ class _MainPageState extends State<MainPage> {
       ],
     ),
     child: child,
-  );
-
-  Widget badge(String text) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-    decoration: BoxDecoration(
-      color: _brandGold,
-      borderRadius: BorderRadius.circular(30),
-    ),
-    child: Text(
-      text,
-      style: const TextStyle(
-        color: _brandNavy,
-        fontSize: 11,
-        fontWeight: FontWeight.w800,
-        letterSpacing: 1,
-      ),
-    ),
   );
 
   Widget dogAvatar({double size = 88}) => Container(
@@ -417,19 +405,6 @@ class _MainPageState extends State<MainPage> {
   Widget home() => ListView(
     padding: const EdgeInsets.fromLTRB(22, 20, 22, 88),
     children: [
-      FilledButton.icon(
-        style: FilledButton.styleFrom(
-          backgroundColor: _brandOrange,
-          foregroundColor: _brandNavy,
-          minimumSize: const Size(0, 54),
-        ),
-        onPressed: () => Navigator.of(context).push(
-          MaterialPageRoute<void>(builder: (_) => const NearbyFinderPage()),
-        ),
-        icon: const Icon(Icons.near_me_outlined),
-        label: const Text('Nearby Finder'),
-      ),
-      const SizedBox(height: 16),
       Container(
         clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
@@ -463,40 +438,38 @@ class _MainPageState extends State<MainPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  badge('EVERY DOG HAS A HOME'),
-                  const SizedBox(height: 22),
-                  const Text(
-                    'Lets help them\nfind their way.',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 33,
-                      fontWeight: FontWeight.w800,
-                      height: 1.15,
-                    ),
+                  const Icon(
+                    Icons.near_me_rounded,
+                    color: _brandGold,
+                    size: 32,
                   ),
                   const SizedBox(height: 14),
                   const Text(
-                    'A familiar face. A helpful neighbour.\n'
-                    'A better chance of getting home.',
-                    style: TextStyle(color: Color(0xFFE3EDFF), height: 1.6),
+                    'Nearby Finder',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 29,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
-                  const SizedBox(height: 22),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Use Bluetooth to find a nearby phone.',
+                    style: TextStyle(color: Color(0xFFE3EDFF), height: 1.4),
+                  ),
+                  const SizedBox(height: 20),
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: _brandOrange,
                       foregroundColor: _brandNavy,
                     ),
-                    onPressed: () => setState(() => page = 1),
-                    icon: Icon(
-                      savedName.isEmpty
-                          ? Icons.add_rounded
-                          : Icons.arrow_forward_rounded,
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const NearbyFinderPage(),
+                      ),
                     ),
-                    label: Text(
-                      savedName.isEmpty
-                          ? 'Add my dog'
-                          : 'View my dog\'s profile',
-                    ),
+                    icon: const Icon(Icons.search),
+                    label: const Text('Open finder'),
                   ),
                 ],
               ),
@@ -504,96 +477,45 @@ class _MainPageState extends State<MainPage> {
           ],
         ),
       ),
-      const SizedBox(height: 30),
-      Row(
-        children: [
-          const Expanded(
-            child: Text(
-              'Your best friend',
-              style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
-            ),
-          ),
-          TextButton(
-            onPressed: () => setState(() => page = 1),
-            child: Text(savedName.isEmpty ? 'Add profile' : 'Edit profile'),
-          ),
-        ],
-      ),
-      const SizedBox(height: 10),
+      const SizedBox(height: 22),
       panel(
         Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                dogAvatar(size: 76),
+                dogAvatar(size: 56),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        savedName.isEmpty ? 'Meet your dog here' : savedName,
+                        savedName.isEmpty ? 'Add your dog' : savedName,
                         style: const TextStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
-                      const SizedBox(height: 5),
-                      Text(
-                        savedName.isEmpty
-                            ? 'Create their first profile'
-                            : savedBreed.isEmpty
-                            ? 'Your four-legged friend'
-                            : savedBreed,
-                      ),
+                      if (savedName.isEmpty)
+                        const Text('Save a name, breed and markings.')
+                      else if (savedBreed.isNotEmpty)
+                        Text(savedBreed),
                     ],
                   ),
                 ),
               ],
             ),
+            if (savedDetails.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(savedDetails, maxLines: 3, overflow: TextOverflow.ellipsis),
+            ],
             const SizedBox(height: 16),
-            Text(
-              savedName.isEmpty
-                  ? 'Keep their name, breed and unique markings together.'
-                  : savedDetails.isEmpty
-                  ? 'Add distinctive markings to make recognition easier.'
-                  : savedDetails,
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: colors.primary,
-                  side: BorderSide(color: colors.outlineVariant),
-                  padding: const EdgeInsets.all(14),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                ),
-                onPressed: () => setState(() => page = 1),
-                icon: const Icon(Icons.pets_outlined),
-                label: Text(
-                  savedName.isEmpty ? 'Create dog profile' : 'Open dog profile',
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-      const SizedBox(height: 18),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.lightbulb_outline_rounded, size: 21),
-            SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                'A clear photo and distinctive markings help people '
-                'recognise your dog.',
+            OutlinedButton.icon(
+              onPressed: () => setState(() => page = 1),
+              icon: const Icon(Icons.add),
+              label: Text(
+                savedName.isEmpty ? 'Create profile' : 'Add another dog',
               ),
             ),
           ],
@@ -614,55 +536,18 @@ class _MainPageState extends State<MainPage> {
           ),
           const SizedBox(width: 4),
           const Text(
-            'My dog profile',
+            'Add a dog',
             style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
           ),
         ],
       ),
       const SizedBox(height: 20),
-      Container(
-        padding: const EdgeInsets.symmetric(vertical: 26, horizontal: 22),
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(
-            colors: [_brandNavy, Color(0xFF183759)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(26),
-        ),
-        child: Column(
-          children: [
-            dogAvatar(size: 98),
-            const SizedBox(height: 14),
-            Text(
-              savedName.isEmpty ? 'Their story starts here.' : savedName,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 25,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            const SizedBox(height: 6),
-            const Text(
-              'Small details. A familiar face.',
-              style: TextStyle(color: Color(0xFFE0EAFF)),
-            ),
-          ],
-        ),
-      ),
-      const SizedBox(height: 22),
       panel(
         Form(
           key: formKey,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'The essentials',
-                style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 6),
               const Text('Help your community recognise your dog.'),
               const SizedBox(height: 24),
               TextFormField(
@@ -705,7 +590,7 @@ class _MainPageState extends State<MainPage> {
                 textCapitalization: TextCapitalization.sentences,
                 decoration: const InputDecoration(
                   labelText: 'Identifying details (optional)',
-                  hintText: 'Coat colour, collar and unique markingsâ€¦',
+                  hintText: 'Coat colour, collar or markings',
                   alignLabelWithHint: true,
                 ),
               ),
@@ -723,12 +608,6 @@ class _MainPageState extends State<MainPage> {
                   saving ? 'Saving...' : 'Save dog profile',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-              ),
-              const SizedBox(height: 10),
-              const Text(
-                "Save your dog's details",
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12),
               ),
             ],
           ),

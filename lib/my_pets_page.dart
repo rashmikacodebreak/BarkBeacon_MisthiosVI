@@ -42,14 +42,13 @@ class _MyPetsPageState extends State<MyPetsPage> {
       await change();
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(successMessage)),
-      );
-    } on FirebaseException catch (error) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(successMessage)));
+    } on FirebaseException {
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not save change (${error.code}).')),
+        SnackBar(content: Text('Couldn’t save. Please try again.')),
       );
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -62,9 +61,8 @@ class _MyPetsPageState extends State<MyPetsPage> {
   }) async {
     final name = await showDialog<String>(
       context: context,
-      builder: (_) => _PetNameDialog(
-        initialName: pet?.data()['name'] as String?,
-      ),
+      builder: (_) =>
+          _PetNameDialog(initialName: pet?.data()['name'] as String?),
     );
 
     if (!mounted || name == null) return;
@@ -116,7 +114,7 @@ class _MyPetsPageState extends State<MyPetsPage> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('Sign-in failed: ${authSnapshot.error}'),
+                  Text('Couldn’t sign in. Please try again.'),
                   TextButton(
                     onPressed: () => setState(() => _user = _signIn()),
                     child: const Text('Retry'),
@@ -154,12 +152,8 @@ class _MyPetsPageState extends State<MyPetsPage> {
                   stream: pets.snapshots(),
                   builder: (context, snapshot) {
                     if (snapshot.hasError) {
-                      final error = snapshot.error;
-                      final detail = error is FirebaseException
-                          ? ' (${error.code})'
-                          : '';
-                      return Center(
-                        child: Text('Could not load pets$detail.'),
+                      return const Center(
+                        child: Text('Couldn’t load your pets. Try again.'),
                       );
                     }
 
@@ -270,10 +264,7 @@ class _PetNameDialogState extends State<_PetNameDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('Cancel'),
         ),
-        FilledButton(
-          onPressed: _submit,
-          child: const Text('Save'),
-        ),
+        FilledButton(onPressed: _submit, child: const Text('Save')),
       ],
     );
   }

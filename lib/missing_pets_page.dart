@@ -302,7 +302,7 @@ class _ReportFormState extends State<_ReportForm> {
       if (mounted) {
         setState(
           () => error = failure.code == 'permission-denied'
-              ? 'Firebase denied access. Check the Firestore rules.'
+              ? 'You don’t have permission to submit this report.'
               : 'Could not submit. Check your connection and try again.',
         );
       }

@@ -16,7 +16,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 
 // BLE advertisements provide proximity. An independently selected, bonded phone
-// carries consent, GPS fixes and UWB session setup over secure Bluetooth Classic.
+// carries consent and GPS fixes over secure Bluetooth Classic.
 @SuppressLint("MissingPermission")
 internal class PhoneNavigation(
     private val activity: Activity,
@@ -31,14 +31,11 @@ internal class PhoneNavigation(
     @Volatile private var server: BluetoothServerSocket? = null
     @Volatile private var link: BluetoothSocket? = null
     private var dialog: AlertDialog? = null
-    private var ranger: PrecisionRanger? = null
     private var fix: Location? = null
     private var lastSeen = 0L
     private var selected = false
     private var lastHint: String? = null
     private var consent = WAIT
-    private var sharing = false
-    private var lastPrecision = 0L
 
     private fun hint(text: String) {
         if (scope.isActive && lastHint != text) {
@@ -50,7 +47,7 @@ internal class PhoneNavigation(
     fun startLocation() {
         runCatching {
             locations?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this)
-        }.onFailure { hint("GPS unavailable. Bluetooth distance is still active.") }
+        }.onFailure { hint("Location unavailable. Bluetooth is still on.") }
     }
 
     override fun onLocationChanged(location: Location) {
@@ -63,18 +60,6 @@ internal class PhoneNavigation(
 
     private fun freshFix(): Location? = fix?.takeIf {
         SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos in 0L..5_000_000_000L
-    }
-
-    private fun preparePrecision() {
-        if (ranger == null && android.os.Build.VERSION.SDK_INT >= 31 &&
-            activity.packageManager.hasSystemFeature("android.hardware.uwb") &&
-            activity.checkSelfPermission("android.permission.UWB_RANGING") ==
-                android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            ranger = PrecisionRanger(activity, finder) { if (scope.isActive) {
-                    if (it != null) lastPrecision = SystemClock.elapsedRealtime()
-                    emit("precision", it)
-                } }
-        }
     }
 
     fun openServer() {
@@ -96,7 +81,7 @@ internal class PhoneNavigation(
                     exchange(peer, false)
                 }
             } catch (e: Exception) {
-                if (isActive) hint("Direction service unavailable. Restart broadcasting to retry.")
+                if (isActive) hint("Restart to share your location.")
             }
         }
     }
@@ -111,17 +96,17 @@ internal class PhoneNavigation(
             .filter { it.type != BluetoothDevice.DEVICE_TYPE_LE }
             .sortedBy { it != device } }.getOrDefault(emptyList())
         if (phones.isEmpty()) {
-            hint("Pair both phones in Bluetooth settings and restart for direction.")
+            hint("Pair both phones in Bluetooth settings for outdoor directions.")
             return
         }
         // A rotating BLE address may differ from the paired Classic address.
         val names = phones.map { it.name ?: "Paired device …${it.address.takeLast(5)}" }
         dialog = AlertDialog.Builder(activity)
-            .setTitle("Which phone is broadcasting?")
+            .setTitle("Choose a phone for outdoor directions")
             .setItems(names.toTypedArray()) { _, index ->
                 if (scope.isActive) connect(phones[index])
             }
-            .setNegativeButton("Distance only") { _, _ -> hint("Restart to choose a paired phone.") }
+            .setNegativeButton("Skip location") { _, _ -> hint("Location sharing is off.") }
             .setCancelable(false).show()
     }
 
@@ -136,7 +121,7 @@ internal class PhoneNavigation(
                         if (!isActive) return@launch
                     }
                     if (consent == DENIED) return@launch
-                    hint("Reconnecting… Check both phones have this update. Stop to choose another phone.")
+                    hint("Reconnecting…")
                 }
                 delay(3500)
             }
@@ -154,8 +139,6 @@ internal class PhoneNavigation(
     private suspend fun exchange(socket: BluetoothSocket, outgoing: Boolean) {
         link = socket
         consent = WAIT
-        sharing = false
-        lastPrecision = 0L
         try {
             if (outgoing) io(socket) { socket.connect() }
             check(socket.remoteDevice.bondState == BluetoothDevice.BOND_BONDED)
@@ -173,12 +156,12 @@ internal class PhoneNavigation(
             link = null
             dialog?.dismiss()
             dialog = null
-            ranger?.close()
-            ranger = null
+            if (!finder) {
+                runCatching { locations?.removeUpdates(this) }
+                fix = null
+            }
             if (finder && scope.isActive) {
                 emit("bearing", null)
-                emit("precision", null)
-                emit("capability", null)
             }
         }
     }
@@ -187,18 +170,18 @@ internal class PhoneNavigation(
         val name = socket.remoteDevice.name ?: "this paired phone"
         dialog = AlertDialog.Builder(activity)
             .setTitle("Share direction with $name?")
-            .setMessage("Share live location and allow precision finding until you stop or disconnect.")
+            .setMessage("Share your live location until you stop or disconnect.")
             .setPositiveButton("Share") { _, _ ->
                 if (scope.isActive && link === socket) {
                     consent = YES
-                    preparePrecision()
-                    hint("Sharing with $name. Keep this screen open.")
+                    hint("Sharing location with $name.")
+                    startLocation()
                 }
             }
-            .setNegativeButton("Distance only") { _, _ ->
+            .setNegativeButton("Skip location") { _, _ ->
                 if (link === socket) {
                     consent = DENIED
-                    hint("Distance only. Restart to allow direction.")
+                    hint("Location sharing is off.")
                 }
             }.setCancelable(false).show()
     }
@@ -206,17 +189,13 @@ internal class PhoneNavigation(
     private suspend fun shareLoop(socket: BluetoothSocket, input: DataInputStream, output: DataOutputStream) {
         var prompted = false
         while (scope.isActive) {
-            val request = io(socket) {
+            io(socket) {
                 check(input.readInt() == code)
-                if (input.readBoolean()) ByteArray(12).also { input.readFully(it) } else null
+                if (input.readBoolean()) input.readFully(ByteArray(12))
             }
             if (!prompted) { prompted = true; ask(socket) }
             val state = consent
             val here = if (state == YES) freshFix() else null
-            val radio = if (state == YES) ranger else null
-            val offer = radio?.offer() ?: byteArrayOf(0)
-            val accepted = request != null && radio != null &&
-                runCatching { radio.start(request, offer, code) }.getOrDefault(false)
             io(socket) {
                 output.writeByte(state)
                 if (state == YES) {
@@ -226,9 +205,10 @@ internal class PhoneNavigation(
                         output.writeDouble(here.longitude)
                         output.writeFloat(here.accuracy)
                     }
-                    output.writeBoolean(accepted)
-                    output.writeByte(offer.size)
-                    output.write(offer)
+                    // Keep the v2 location link compatible with earlier phones.
+                    output.writeBoolean(false)
+                    output.writeByte(1)
+                    output.writeByte(0)
                 }
                 output.flush()
             }
@@ -236,8 +216,7 @@ internal class PhoneNavigation(
         }
     }
 
-    private data class Reply(val state: Int, val location: Location? = null,
-        val accepted: Boolean = false, val offer: ByteArray = byteArrayOf(0))
+    private data class Reply(val state: Int, val location: Location? = null)
 
     private fun readReply(input: DataInputStream): Reply {
         val state = input.readUnsignedByte()
@@ -248,74 +227,32 @@ internal class PhoneNavigation(
             accuracy = input.readFloat()
             require(latitude in -90.0..90.0 && longitude in -180.0..180.0)
         } else null
-        val accepted = input.readBoolean()
+        input.readBoolean()
         val size = input.readUnsignedByte()
         require(size == 1 || size == 18)
-        return Reply(state, location, accepted, ByteArray(size).also { input.readFully(it) })
+        input.readFully(ByteArray(size))
+        return Reply(state, location)
     }
 
     private suspend fun findLoop(socket: BluetoothSocket, input: DataInputStream, output: DataOutputStream) {
-        var request: ByteArray? = null
-        var offer = byteArrayOf()
-        var attempted = false
-        var status = ""
-        var deadline = Long.MAX_VALUE
         while (scope.isActive) {
-            val sent = request
             val start = SystemClock.elapsedRealtime()
             val reply = io(socket) {
                 output.writeInt(code)
-                output.writeBoolean(sent != null)
-                if (sent != null) output.write(sent)
+                output.writeBoolean(false)
                 output.flush()
                 readReply(input)
             }
             consent = reply.state
             when (reply.state) {
-                WAIT -> hint("Tap Share on the broadcasting phone.")
-                DENIED -> { hint("Distance only. Sharing was declined."); return }
+                WAIT -> hint("Tap Share on the other phone.")
+                DENIED -> { hint("Location sharing is off."); return }
                 YES -> {
-                    if (!sharing) {
-                        sharing = true
-                        deadline = SystemClock.elapsedRealtime() + 12000
-                        preparePrecision()
-                    }
                     bearing(reply.location?.takeIf { SystemClock.elapsedRealtime() - start < 2000 })
-                    val radio = ranger
-                    val before = status
-                    if (sent != null) {
-                        val ok = reply.accepted && radio != null &&
-                            runCatching { radio.start(sent, offer, code) }.getOrDefault(false)
-                        status = if (!ok) "failed" else if (radio?.hasAngle == true) "ranging" else "rangeOnly"
-                        deadline = SystemClock.elapsedRealtime() + 12000
-                        request = null
-                        offer.fill(0)
-                    } else if (!attempted) {
-                        status = when {
-                            radio == null -> "local"
-                            SystemClock.elapsedRealtime() > deadline -> "failed"
-                            radio.preparing || reply.offer.contentEquals(byteArrayOf(1)) -> "preparing"
-                            !radio.ready -> "local"
-                            reply.offer.size != 18 -> "peer"
-                            else -> {
-                                offer = reply.offer
-                                request = radio.makeRequest(offer, code)
-                                attempted = true
-                                if (request == null) "failed" else "preparing"
-                            }
-                        }
-                    }
-                    if (attempted && request == null && radio != null) {
-                        val now = SystemClock.elapsedRealtime()
-                        if (lastPrecision > 0 && now - lastPrecision < 3000) {
-                            status = if (radio.hasAngle) "ranging" else "rangeOnly"
-                        } else if (now > deadline) status = "failed"
-                    }
-                    if (status != before) emit("capability", status)
                 }
                 else -> error("Unexpected reply")
             }
-            delay(if (request != null) 50L else 900L)
+            delay(900L)
         }
     }
 
@@ -323,7 +260,7 @@ internal class PhoneNavigation(
         val here = freshFix()
         if (here == null || there == null) {
             emit("bearing", null)
-            hint("For GPS direction, take both phones outdoors with Location on.")
+            hint("For outdoor directions, turn on Location on both phones.")
             return
         }
         val uncertainty = here.accuracy + there.accuracy
@@ -331,7 +268,7 @@ internal class PhoneNavigation(
         if (!uncertainty.isFinite() || there.accuracy <= 0 || !separation.isFinite() ||
             separation <= maxOf(5f, uncertainty * 1.5f)) {
             emit("bearing", null)
-            hint("Too close for reliable GPS direction.")
+            hint("Location is too uncertain.")
             return
         }
         val field = GeomagneticField(here.latitude.toFloat(), here.longitude.toFloat(),
@@ -344,7 +281,6 @@ internal class PhoneNavigation(
     fun close() {
         scope.cancel()
         dialog?.dismiss()
-        ranger?.close()
         runCatching { link?.close() }
         runCatching { server?.close() }
         runCatching { locations?.removeUpdates(this) }

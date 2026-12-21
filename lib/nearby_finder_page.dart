@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'nearby_signal.dart';
+
 enum _Mode { find, broadcast }
 
 class NearbyFinderPage extends StatefulWidget {
@@ -24,64 +26,202 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
   bool _compassAvailable = true;
   double? _heading;
   double? _target;
-  double? _precisionRange;
-  double? _precisionAngle;
-  Timer? _precisionTimeout;
+  final _radio = NearbySignal();
+  final _clock = Stopwatch()..start();
+  DistanceProfile? _saved;
+  bool _useSaved = false;
+  bool _calibrating = false;
+  double? _near;
+  Timer? _capture;
+  final _readings = <double>[];
+  String? _feedback;
+  Timer? _expiry;
+  double? _suggestion;
+  bool _buzzing = false;
   double _turns = 0;
   String? _guide;
   Timer? _bearingTimeout;
   Timer? _pulses;
   bool _muted = false;
+  bool _outdoor = false;
 
-  double? get _metres => _precisionRange ?? _bluetoothMetres;
-
-  double? get _bluetoothMetres => _signal == null
+  double? get _signal => _radio.filtered;
+  double? get _metres => _signal == null
       ? null
-      : math.pow(10, (-59 - _signal!) / 24).clamp(0.2, 100).toDouble();
-
-  String? _capability;
-  bool _upright = false;
+      : (_useSaved ? _saved! : DistanceProfile.standard).metres(_signal!);
   bool _flat = false;
   Timer? _poseTimeout;
-  bool get _usingUwb => _precisionAngle != null && _upright;
   bool get _gpsUsable => _target != null && (_metres ?? 0) > 5;
+  double? get _direction => _gpsUsable ? _target : _suggestion;
   bool get _canPoint =>
       _mode == _Mode.find &&
-      (_usingUwb ||
-          (_gpsUsable && _heading != null && _flat && _compassAvailable));
+      !_calibrating &&
+      (_metres ?? 0) >= 1 &&
+      _direction != null &&
+      _heading != null &&
+      _flat &&
+      _compassAvailable;
 
   void _aim() {
     if (!_canPoint) return;
-    final desired = (_usingUwb ? _precisionAngle! : _target! - _heading!) / 360;
+    final desired = (_direction! - _heading!) / 360;
     _turns += (desired - _turns + 0.5) % 1 - 0.5;
   }
 
   String get _guidance {
-    if (_gpsUsable && _precisionAngle == null) {
-      if (!_compassAvailable) return 'Compass unavailable on this phone.';
-      return _flat
-          ? 'Move away from magnets and calibrate the compass.'
-          : 'Hold the phone flat for GPS direction.';
-    }
-    if (_precisionAngle != null || _capability == 'ranging') {
-      return _upright
-          ? 'Turn slowly to look for the other phone.'
-          : 'Hold upright in portrait with the back facing the other phone.';
-    }
-    if (_capability == 'preparing') return 'Starting precision finding…';
-    if (_capability != null && (_metres ?? 100) <= 5) {
-      return 'You’re close. Follow the distance as you move.';
-    }
-    return _guide ?? 'Looking for direction…';
+    if (_calibrating && _signal == null) return 'Waiting for a signal…';
+    if (_calibrating) return 'Keep both phones at the same height.';
+    if (!_compassAvailable) return 'Watch the distance as you walk.';
+    if ((_metres ?? 100) < 1) return 'Check around you.';
+    if (!_flat) return 'Hold your phone flat.';
+    if (_heading == null) return 'Move away from metal and try again.';
+    return 'Walk a few steps with your phone pointing ahead.';
   }
 
-  String? get _detail => switch (_capability) {
-    'local' => 'UWB unavailable on this phone',
-    'peer' => 'UWB unavailable on the broadcasting phone',
-    'rangeOnly' => 'This finder supports UWB distance only',
-    'failed' => 'UWB could not start. Restart both sessions to retry.',
-    _ => null,
-  };
+  Future<void> _loadCalibration() async {
+    try {
+      final pair = await _channel.invokeListMethod<num>('readCalibration');
+      if (mounted && pair != null && pair.length == 2) {
+        setState(
+          () => _saved = DistanceProfile.fit(
+            pair.first.toDouble(),
+            pair.last.toDouble(),
+          ),
+        );
+      }
+    } on PlatformException {
+      // Searching still works with the standard profile.
+    }
+  }
+
+  void _calibrate(bool active) {
+    _capture?.cancel();
+    _capture = null;
+    _near = null;
+    _feedback = null;
+    _calibrating = active;
+    _readings.clear();
+    _clearWalk();
+    _syncPulses();
+  }
+
+  void _clearWalk() {
+    _expiry?.cancel();
+    _suggestion = null;
+    _radio.reset();
+  }
+
+  void _measure() {
+    _readings.clear();
+    setState(() {
+      _feedback = null;
+      _capture = Timer(const Duration(seconds: 6), () {
+        setState(() {
+          _capture = null;
+          final reading = referenceReading(_readings);
+          if (reading == null) {
+            _feedback = 'Signal unclear. Hold still and try again.';
+          } else if (_near == null) {
+            _near = reading;
+          } else {
+            final profile = DistanceProfile.fit(_near!, reading);
+            if (profile == null) {
+              _near = null;
+              _feedback = 'Readings didn’t match. Try again in an open space.';
+              return;
+            }
+            _saved = profile;
+            _useSaved = true;
+            _calibrate(false);
+            _feedback = 'Distance adjusted for these phones.';
+            unawaited(_save(profile, _session));
+          }
+        });
+      });
+    });
+  }
+
+  Future<void> _save(DistanceProfile profile, int session) async {
+    try {
+      await _channel.invokeMethod<void>('saveCalibration', {
+        'near': profile.near,
+        'far': profile.far,
+      });
+    } on PlatformException {
+      if (mounted && session == _session) {
+        setState(() => _feedback = 'Adjusted for this search only.');
+      }
+    }
+  }
+
+  Widget _settings() {
+    final step = _near == null ? '1 m' : '6 m';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_calibrating) ...[
+          const SizedBox(height: 16),
+          Text(
+            _capture == null
+                ? 'Place the phones $step apart with a clear path between them.'
+                : 'Hold still for 6 seconds…',
+            textAlign: TextAlign.center,
+          ),
+          if (_capture == null)
+            FilledButton(
+              onPressed: _signal == null ? null : _measure,
+              child: Text('Measure at $step'),
+            )
+          else
+            const LinearProgressIndicator(),
+          TextButton(
+            onPressed: () => setState(() => _calibrate(false)),
+            child: const Text('Cancel'),
+          ),
+        ] else ...[
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Vibrate within 5 m'),
+            value: !_muted,
+            onChanged: (enabled) {
+              setState(() => _muted = !enabled);
+              _syncPulses();
+            },
+          ),
+          if (_saved != null)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Use saved calibration'),
+              subtitle: const Text(
+                'For the same two phones in the same roles.',
+              ),
+              value: _useSaved,
+              onChanged: (value) {
+                setState(() {
+                  _useSaved = value;
+                  _feedback = null;
+                  _aim();
+                });
+                _syncPulses();
+              },
+            ),
+          if (_saved == null && _signal != null)
+            const Text(
+              'For a better estimate, calibrate these phones once.',
+              textAlign: TextAlign.center,
+            ),
+          TextButton.icon(
+            onPressed: _signal == null
+                ? null
+                : () => setState(() => _calibrate(true)),
+            icon: const Icon(Icons.straighten),
+            label: const Text('Calibrate distance'),
+          ),
+        ],
+        if (_feedback != null) Text(_feedback!, textAlign: TextAlign.center),
+      ],
+    );
+  }
 
   Future<void> _haptic(String method) async {
     try {
@@ -92,7 +232,12 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
   }
 
   void _syncPulses() {
-    final close = !_muted && _mode == _Mode.find && (_metres ?? 100) <= 5;
+    final close =
+        !_muted &&
+        !_calibrating &&
+        _mode == _Mode.find &&
+        (_metres ?? 100) <= (_buzzing ? 5.5 : 5);
+    _buzzing = close;
     if (close && _pulses == null) {
       unawaited(_haptic('buzz'));
       _pulses = Timer.periodic(const Duration(milliseconds: 3200), (_) {
@@ -105,7 +250,6 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     }
   }
 
-  double? _signal;
   int _session = 0;
 
   bool get _supported =>
@@ -117,6 +261,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     if (_supported) {
       _channel.setMethodCallHandler(_onEvent);
       unawaited(_openCompass());
+      unawaited(_loadCalibration());
     }
   }
 
@@ -140,39 +285,18 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
         setState(() {
           _heading = pose[3] == true && next.isFinite ? next : null;
           _flat = (pose[1] as num) > 0.78;
-          _upright = (pose[2] as num) > 0.78;
+
           _aim();
         });
         _poseTimeout = Timer(const Duration(seconds: 2), () {
           setState(() {
             _heading = null;
             _flat = false;
-            _upright = false;
           });
         });
-        case 'capability':
-  if (_mode == _Mode.find) {
-    setState(() => _capability = event.arguments as String?);
-  }
-      case 'precision':
-        if (_mode != _Mode.find) return;
-        _precisionTimeout?.cancel();
-        final fix = event.arguments as List?;
-        setState(() {
-          _precisionRange = (fix?[0] as num?)?.toDouble();
-          _precisionAngle = (fix?[1] as num?)?.toDouble();
-          _aim();
-        });
-        _syncPulses();
-        if (fix != null) {
-          _precisionTimeout = Timer(const Duration(seconds: 2), () {
-            setState(() {
-              _precisionRange = null;
-              _precisionAngle = null;
-              _aim();
-            });
-            _syncPulses();
-          });
+      case 'motion':
+        if (_mode == _Mode.find && !_calibrating) {
+          _radio.motion(_clock.elapsedMilliseconds);
         }
       case 'guide':
         if (_mode != null) setState(() => _guide = event.arguments as String);
@@ -191,24 +315,41 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
             setState(() {
               _target = null;
               _aim();
-              _guide = 'Waiting for a fresh direction…';
             });
           });
         }
       case 'rssi':
         if (_mode != _Mode.find) return;
         final sample = (event.arguments as num).toDouble();
-        if (sample >= 0 || sample < -120) return;
+        if (!sample.isFinite || sample >= 0 || sample < -120) return;
         setState(() {
-          _signal = _signal == null ? sample : _signal! * 0.8 + sample * 0.2;
+          if (_capture != null) _readings.add(sample);
+          final now = _clock.elapsedMilliseconds;
+          _radio.add(sample, now, _flat && !_calibrating ? _heading : null);
+          _suggestion = _radio.direction(now);
+          if (_suggestion != null && !(_expiry?.isActive ?? false)) {
+            _expiry = Timer.periodic(const Duration(milliseconds: 250), (
+              timer,
+            ) {
+              if (_radio.direction(_clock.elapsedMilliseconds) == null) {
+                timer.cancel();
+                setState(() => _suggestion = null);
+              }
+            });
+          }
           _message = null;
           _aim();
         });
         _syncPulses();
         _signalTimeout?.cancel();
-        _signalTimeout = Timer(const Duration(seconds: 5), () {
+        _signalTimeout = Timer(const Duration(seconds: 3), () {
           setState(() {
-            _signal = null;
+            _clearWalk();
+            if (_capture != null) {
+              _capture?.cancel();
+              _capture = null;
+              _feedback = 'Signal lost. Try again when the phone reconnects.';
+            }
             _target = null;
             _aim();
             _message = null;
@@ -224,20 +365,21 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     _signalTimeout?.cancel();
     _poseTimeout?.cancel();
     _bearingTimeout?.cancel();
-    _precisionTimeout?.cancel();
+    _expiry?.cancel();
+    _capture?.cancel();
     _session++;
     setState(() {
       _mode = null;
-      _capability = null;
+      _useSaved = false;
+      _calibrate(false);
+      _outdoor = false;
       _heading = null;
       _flat = false;
-      _upright = false;
-      _precisionRange = null;
-      _precisionAngle = null;
+
       _turns = 0;
       _target = null;
       _guide = null;
-      _signal = null;
+
       _message = message;
       _busy = false;
     });
@@ -253,9 +395,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
           .padLeft(6, '0');
     }
     if (!RegExp(r'^\d{6}$').hasMatch(_code.text)) {
-      setState(
-        () => _message = 'Enter the broadcasting phone’s six-digit code.',
-      );
+      setState(() => _message = 'Enter the six digits from the other phone.');
       return;
     }
     FocusScope.of(context).unfocus();
@@ -266,7 +406,10 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
       _message = null;
     });
     try {
-      await _channel.invokeMethod<void>(mode.name, {'code': _code.text});
+      await _channel.invokeMethod<void>(mode.name, {
+        'code': _code.text,
+        'outdoor': _outdoor,
+      });
       if (mounted && session == _session) setState(() => _busy = false);
     } on PlatformException catch (error) {
       if (mounted && session == _session) _reset(error.message);
@@ -284,7 +427,8 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
     _poseTimeout?.cancel();
     _bearingTimeout?.cancel();
     _pulses?.cancel();
-    _precisionTimeout?.cancel();
+    _expiry?.cancel();
+    _capture?.cancel();
     if (_supported) {
       _channel.setMethodCallHandler(null);
       unawaited(_channel.invokeMethod<void>('close'));
@@ -308,13 +452,11 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
         : const Color(0xFFB3D6FF);
     final distance = metres == null
         ? '—'
-        : _precisionRange != null
-        ? '${metres.toStringAsFixed(1)} m'
         : metres < 1
         ? '< 1 m'
         : metres >= 100
         ? '100+ m'
-        : '~${metres.toStringAsFixed(1)} m';
+        : 'About ${metres.round()} m';
     final aligned = (_turns - _turns.round()).abs() < 15 / 360;
     final delta = (_turns % 1 * 360 + 180) % 360 - 180;
     final hint = _canPoint
@@ -365,8 +507,8 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                               : nearby
                               ? 'NEARBY'
                               : finding
-                              ? 'FINDING PHONE'
-                              : 'NEARBY FINDER',
+                              ? (signal == null ? 'SEARCHING' : 'IN RANGE')
+                              : 'BARKBEACON',
                           style: TextStyle(
                             color: accent,
                             fontWeight: FontWeight.w700,
@@ -375,7 +517,7 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                         ),
                         const SizedBox(height: 16),
                         SizedBox.square(
-                          dimension: 210,
+                          dimension: finding ? 178 : 68,
                           child: Center(
                             child: finding
                                 ? Semantics(
@@ -412,17 +554,10 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                                 : _logo(accent),
                           ),
                         ),
-                        if (finding)
+                        if (_canPoint)
                           Text(
-                            _canPoint
-                                ? 'Toward phone'
-                                : metres == null
-                                ? 'Searching'
-                                : 'Distance only',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
+                            _gpsUsable ? 'Toward phone' : 'Suggested direction',
+                            style: const TextStyle(color: Colors.white70),
                           ),
                         const SizedBox(height: 8),
                         if (_mode != null)
@@ -434,22 +569,16 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                               fontWeight: FontWeight.bold,
                             ),
                           ),
-                        if (broadcast || metres != null)
-                          Text(
-                            broadcast
-                                ? 'Keep this screen open'
-                                : _precisionRange != null
-                                ? 'UWB distance'
-                                : 'Estimated distance',
-                            style: const TextStyle(color: Colors.white70),
+                        if (broadcast)
+                          const Text(
+                            'Keep this screen open',
+                            style: TextStyle(color: Colors.white70),
                           ),
                         if (finding) ...[
-                          const SizedBox(height: 16),
+                          const SizedBox(height: 12),
                           Text(
-                            signal == null &&
-                                    !_canPoint &&
-                                    _precisionRange == null
-                                ? 'Searching for the phone…'
+                            signal == null && !_calibrating
+                                ? 'Looking for the other phone…'
                                 : hint,
                             textAlign: TextAlign.center,
                             style: const TextStyle(
@@ -457,23 +586,22 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                               fontSize: 17,
                             ),
                           ),
-                          if (!_canPoint && _detail != null)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 8),
-                              child: Text(
-                                _detail!,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(color: Colors.white70),
-                              ),
-                            ),
-                          if (_canPoint)
+                          if (_outdoor &&
+                              _guide != null &&
+                              !_canPoint &&
+                              !_calibrating)
                             Text(
-                              _usingUwb
-                                  ? 'UWB direction · Hold upright in portrait'
-                                  : 'GPS direction · Hold flat',
+                              _guide!,
                               textAlign: TextAlign.center,
-                              style: TextStyle(color: Colors.white70),
+                              style: const TextStyle(color: Colors.white70),
                             ),
+                          if (signal != null) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              'Signal  ${signal.round()} dBm',
+                              style: const TextStyle(color: Colors.white70),
+                            ),
+                          ],
                         ],
                       ],
                     ),
@@ -482,24 +610,15 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                     Padding(
                       padding: const EdgeInsets.only(top: 16),
                       child: Text(
-                        _guide ?? 'Enter this code on the paired finder phone. Approve Share here to send your live location.',
+                        _guide ?? 'Enter this code on the other phone. Only share it with someone you trust.',
                       ),
                     ),
-                  if (finding)
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Vibrate within 5 m'),
-                      value: !_muted,
-                      onChanged: (enabled) {
-                        setState(() => _muted = !enabled);
-                        _syncPulses();
-                      },
-                    ),
+                  if (finding) _settings(),
                   if (_mode == null)
                     const Padding(
                       padding: EdgeInsets.only(top: 16),
                       child: Text(
-                        'Pair the phones in Bluetooth settings first. Choose the broadcaster by name when prompted, then tap Share on that phone. Close-range direction requires compatible UWB on both phones.',
+                        'Turn on Bluetooth on both phones. Tap “Show my code” on the other phone, then enter its code here.',
                       ),
                     ),
                   if (_message != null)
@@ -532,7 +651,14 @@ class _NearbyFinderPageState extends State<NearbyFinderPage> {
                     ),
                     OutlinedButton(
                       onPressed: () => _start(_Mode.broadcast),
-                      child: const Text('Broadcast this phone'),
+                      child: const Text('Show my code'),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Outdoor directions'),
+                      subtitle: const Text('Use location with a paired phone.'),
+                      value: _outdoor,
+                      onChanged: (value) => setState(() => _outdoor = value),
                     ),
                   ] else
                     OutlinedButton(
