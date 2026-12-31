@@ -3,7 +3,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 class MyPetsPage extends StatefulWidget {
-  const MyPetsPage({super.key});
+  const MyPetsPage({super.key, this.selectedId});
+  final String? selectedId;
 
   @override
   State<MyPetsPage> createState() => _MyPetsPageState();
@@ -69,7 +70,10 @@ class _MyPetsPageState extends State<MyPetsPage> {
 
     await _saveChange(() async {
       if (pet == null) {
-        await pets.add({'name': name});
+        await pets.add({
+          'name': name,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
       } else {
         await pet.reference.update({'name': name});
       }
@@ -172,7 +176,20 @@ class _MyPetsPageState extends State<MyPetsPage> {
                       itemBuilder: (context, index) {
                         final pet = documents[index];
                         return ListTile(
-                          leading: const Icon(Icons.pets),
+                          selected: pet.id == widget.selectedId,
+                          leading: Icon(
+                            pet.id == widget.selectedId
+                                ? Icons.check_circle
+                                : Icons.pets,
+                          ),
+                          subtitle: Text(
+                            pet.id == widget.selectedId
+                                ? 'Selected'
+                                : 'Tap to select',
+                          ),
+                          onTap: _saving
+                              ? null
+                              : () => Navigator.pop(context, pet.id),
                           title: Text(pet.data()['name'] as String),
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,

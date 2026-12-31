@@ -14,6 +14,8 @@ dependencies:
   cloud_firestore: ^7.0.0
   firebase_auth: ^7.0.1
   image_picker: ^1.2.4
+  google_fonts: ^9.0.0
+  path_provider: ^2.1.6
   flutter_map: ^8.3.2
   geolocator: ^14.1.2
   latlong2: ^0.10.1

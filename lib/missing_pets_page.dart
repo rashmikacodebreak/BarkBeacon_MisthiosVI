@@ -1,3 +1,8 @@
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:url_launcher/url_launcher.dart';
+
 import 'dart:ui' as ui;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -18,7 +23,8 @@ Future<User> _signedInUser() async {
 }
 
 class MissingPetsPage extends StatefulWidget {
-  const MissingPetsPage({super.key});
+  const MissingPetsPage({super.key, this.activeName = ''});
+  final String activeName;
 
   @override
   State<MissingPetsPage> createState() => _MissingPetsPageState();
@@ -39,10 +45,51 @@ class _MissingPetsPageState extends State<MissingPetsPage> {
     reports = _reports.orderBy('createdAt', descending: true).snapshots();
   }
 
+  Future<void> found(
+    DocumentReference<Map<String, dynamic>> report,
+    String name,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('Found $name?'),
+        content: const Text(
+          'Remove this missing report for everyone? Your saved pet stays in My Pets.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Remove report'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      await report.delete();
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not remove report. Check your connection and owner permissions.',
+            ),
+          ),
+        );
+    }
+  }
+
   Future<void> openForm({String? reportId, String? petName}) async {
     final saved = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => _ReportForm(reportId: reportId, petName: petName),
+        builder: (_) => _ReportForm(
+          reportId: reportId,
+          petName: petName ?? widget.activeName,
+        ),
       ),
     );
     if (!mounted || saved != true) return;
@@ -132,14 +179,20 @@ class _MissingPetsPageState extends State<MissingPetsPage> {
                                 "Last seen near ${data['location']}\n${data['description']}",
                               ),
                             ),
-                            if (data['ownerId'] == auth.data!.uid)
+                            if (data['ownerId'] == auth.data!.uid) ...[
                               ExpansionTile(
                                 title: const Text('View sightings'),
                                 children: [
                                   _SightingsList(report: report.reference),
                                 ],
-                              )
-                            else
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    found(report.reference, petName),
+                                icon: const Icon(Icons.check_circle_outline),
+                                label: const Text('Found dog'),
+                              ),
+                            ] else
                               TextButton(
                                 onPressed: () => openForm(
                                   reportId: report.id,
@@ -191,13 +244,7 @@ class _SightingsListState extends State<_SightingsList> {
           return const ListTile(title: Text('No sightings yet.'));
         }
         return Column(
-          children: [
-            for (final doc in docs)
-              ListTile(
-                title: Text(doc.data()['location'] as String),
-                subtitle: Text(doc.data()['description'] as String),
-              ),
-          ],
+          children: [for (final doc in docs) sightingTile(context, doc.data())],
         );
       },
     );
@@ -216,7 +263,36 @@ class _ReportForm extends StatefulWidget {
 
 class _ReportFormState extends State<_ReportForm> {
   final form = GlobalKey<FormState>();
-  final name = TextEditingController();
+  late final name = TextEditingController(
+    text: isSighting ? '' : widget.petName,
+  );
+  final map = MapController();
+  LatLng? pin;
+
+  Future<void> locate() async {
+    final previous = pin;
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied)
+        permission = await Geolocator.requestPermission();
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever)
+        throw StateError('No permission');
+      final pos = await Geolocator.getCurrentPosition().timeout(
+        const Duration(seconds: 12),
+      );
+      if (!mounted || previous != pin || busy) return;
+      final point = LatLng(pos.latitude, pos.longitude);
+      map.move(point, 18);
+      setState(() => pin = point);
+    } catch (_) {
+      if (mounted)
+        setState(
+          () => error = 'Location unavailable. Tap the map to place your pin.',
+        );
+    }
+  }
+
   final location = TextEditingController();
   final description = TextEditingController();
   final picker = ImagePicker();
@@ -228,6 +304,7 @@ class _ReportFormState extends State<_ReportForm> {
 
   @override
   void dispose() {
+    map.dispose();
     name.dispose();
     location.dispose();
     description.dispose();
@@ -267,6 +344,10 @@ class _ReportFormState extends State<_ReportForm> {
 
   Future<void> save() async {
     if (busy || !form.currentState!.validate()) return;
+    if (isSighting && pin == null) {
+      setState(() => error = 'Tap the map to drop a pin.');
+      return;
+    }
     if (!isSighting && photo == null) {
       setState(() => error = 'Choose a photo of your pet.');
       return;
@@ -277,8 +358,10 @@ class _ReportFormState extends State<_ReportForm> {
       error = null;
     });
     final fields = <String, dynamic>{
-      'location': location.text.trim(),
-      'description': description.text.trim(),
+      'location': isSighting ? coordinates(pin!) : location.text.trim(),
+      'description': isSighting && description.text.trim().isEmpty
+          ? 'Spotted here'
+          : description.text.trim(),
       'createdAt': FieldValue.serverTimestamp(),
     };
     try {
@@ -327,7 +410,9 @@ class _ReportFormState extends State<_ReportForm> {
       enabled: !busy,
       maxLength: limit,
       maxLines: lines,
-      validator: (value) => (value ?? '').trim().isEmpty ? 'Required' : null,
+      validator: isSighting
+          ? null
+          : (value) => (value ?? '').trim().isEmpty ? 'Required' : null,
     );
   }
 
@@ -345,18 +430,85 @@ class _ReportFormState extends State<_ReportForm> {
             child: ListView(
               padding: const EdgeInsets.all(20),
               children: [
-                if (isSighting) Text('Sighting for ${widget.petName}'),
-                if (!isSighting) field(name, 'Pet name', 80),
-                field(
-                  location,
-                  isSighting ? 'Sighting location' : 'Last-seen location',
-                  200,
-                ),
+                if (isSighting) ...[
+                  Text(
+                    'Where did you see ${widget.petName}?',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  const Text('Tap to place or move the pin. Pinch to zoom.'),
+                  const SizedBox(height: 12),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: SizedBox(
+                      height: MediaQuery.sizeOf(context).height * .43,
+                      child: FlutterMap(
+                        mapController: map,
+                        options: MapOptions(
+                          initialCenter: const LatLng(6.9271, 79.8612),
+                          initialZoom: 13,
+                          maxZoom: 19,
+                          onTap: (_, point) {
+                            if (!busy)
+                              setState(() {
+                                pin = point;
+                                error = null;
+                              });
+                          },
+                        ),
+                        children: [
+                          TileLayer(
+                            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                            userAgentPackageName: 'com.example.bark_beacon',
+                            maxNativeZoom: 19,
+                          ),
+                          if (pin != null)
+                            MarkerLayer(
+                              markers: [
+                                Marker(
+                                  point: pin!,
+                                  alignment: Alignment.topCenter,
+                                  width: 48,
+                                  height: 48,
+                                  child: const Icon(
+                                    Icons.location_pin,
+                                    size: 48,
+                                    color: Color(0xFFC43300),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          RichAttributionWidget(
+                            attributions: [
+                              TextSourceAttribution(
+                                'OpenStreetMap contributors',
+                                onTap: () => launchUrl(
+                                  Uri.https(
+                                    'www.openstreetmap.org',
+                                    '/copyright',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: busy ? null : locate,
+                    icon: const Icon(Icons.my_location),
+                    label: const Text('Use my location'),
+                  ),
+                  if (pin != null) Center(child: Text(coordinates(pin!))),
+                  const SizedBox(height: 12),
+                ] else
+                  field(name, 'Pet name', 80),
+                if (!isSighting) field(location, 'Last-seen location', 200),
                 field(
                   description,
-                  isSighting ? 'What did you see?' : 'Pet description',
+                  isSighting ? 'Notes (optional)' : 'Pet description',
                   1000,
-                  lines: 4,
+                  lines: isSighting ? 2 : 4,
                 ),
                 if (!isSighting) ...[
                   if (photo != null) Image.memory(photo!.bytes, height: 160),
@@ -378,7 +530,7 @@ class _ReportFormState extends State<_ReportForm> {
                 const SizedBox(height: 12),
                 FilledButton(
                   onPressed: busy ? null : save,
-                  child: const Text('Submit'),
+                  child: Text(isSighting ? 'Submit sighting' : 'Submit'),
                 ),
                 if (busy) const LinearProgressIndicator(),
               ],
@@ -388,4 +540,46 @@ class _ReportFormState extends State<_ReportForm> {
       ),
     );
   }
+}
+
+String coordinates(LatLng p) =>
+    '${p.latitude.toStringAsFixed(6)}, ${p.longitude.toStringAsFixed(6)}';
+
+Widget sightingTile(BuildContext context, Map<String, dynamic> data) {
+  final location = data['location'] as String;
+  final parts = location.split(',');
+  final lat = double.tryParse(parts.first);
+  final lng = double.tryParse(parts.last);
+  final valid =
+      parts.length == 2 &&
+      lat != null &&
+      lng != null &&
+      lat.abs() <= 90 &&
+      lng.abs() <= 180;
+  return ListTile(
+    title: Text(location),
+    subtitle: Text(data['description'] as String),
+    trailing: valid ? const Icon(Icons.map_outlined) : null,
+    onTap: !valid
+        ? null
+        : () async {
+            final pair = '$lat,$lng';
+            for (final url in [
+              'geo:$pair?q=$pair',
+              'https://www.google.com/maps/search/?api=1&query=$pair',
+            ]) {
+              try {
+                if (await launchUrl(
+                  Uri.parse(url),
+                  mode: LaunchMode.externalApplication,
+                ))
+                  return;
+              } catch (_) {}
+            }
+            if (context.mounted)
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Unable to open a map app.')),
+              );
+          },
+  );
 }

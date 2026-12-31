@@ -6,7 +6,13 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'firebase_options.dart';
 import 'my_pets_page.dart';
 import 'missing_pets_page.dart';
-import 'pet_map_page.dart';
+
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:path_provider/path_provider.dart';
+
 import 'nearby_finder_page.dart';
 
 Future<void> main() async {
@@ -73,6 +79,7 @@ ThemeData _barkBeaconTheme(Brightness brightness) {
       ),
     ),
     textTheme: base.textTheme.apply(
+      fontFamily: GoogleFonts.inter().fontFamily,
       bodyColor: scheme.onSurface,
       displayColor: scheme.onSurface,
     ),
@@ -137,7 +144,21 @@ class _MainPageState extends State<MainPage> {
   ColorScheme get colors => Theme.of(context).colorScheme;
 
   int page = 0;
-  bool mapOpened = false;
+  String? selectedId;
+  int revision = 0;
+
+  Future<File> preference(String uid) async =>
+      File('${(await getApplicationSupportDirectory()).path}/active-$uid');
+
+  Future<void> remember(String uid, String id) async {
+    if (kIsWeb) return;
+    try {
+      await (await preference(uid)).writeAsString(id);
+    } catch (_) {
+      debugPrint('Unable to persist pet selection');
+    }
+  }
+
   bool saving = false;
 
   final formKey = GlobalKey<FormState>();
@@ -155,7 +176,8 @@ class _MainPageState extends State<MainPage> {
     loadHomePet();
   }
 
-  Future<void> loadHomePet() async {
+  Future<void> loadHomePet([String? selection]) async {
+    final version = ++revision;
     try {
       final user = await FirebaseAuth.instance.authStateChanges().first;
       if (user == null) return;
@@ -164,13 +186,23 @@ class _MainPageState extends State<MainPage> {
           .collection('users')
           .doc(user.uid)
           .collection('pets')
-          .orderBy('createdAt', descending: true)
-          .limit(1)
           .get();
-
-      if (!mounted || result.docs.isEmpty || savedName.isNotEmpty) return;
-
-      final pet = result.docs.first.data();
+      var id = selection ?? selectedId;
+      if (id == null && !kIsWeb) {
+        try {
+          id = await (await preference(user.uid)).readAsString();
+        } catch (_) {}
+      }
+      if (!mounted || revision != version) return;
+      final docs = result.docs.toList();
+      int time(Map<String, dynamic> d) =>
+          (d['createdAt'] as Timestamp?)?.millisecondsSinceEpoch ?? 0;
+      docs.sort((a, b) => time(b.data()).compareTo(time(a.data())));
+      final active =
+          docs.where((d) => d.id == id).firstOrNull ?? docs.firstOrNull;
+      selectedId = active?.id;
+      final pet = active?.data() ?? <String, dynamic>{};
+      remember(user.uid, selectedId ?? '');
 
       setState(() {
         savedName = pet['name'] as String? ?? '';
@@ -208,7 +240,7 @@ class _MainPageState extends State<MainPage> {
         throw StateError('Firebase sign-in did not return a user.');
       }
 
-      await FirebaseFirestore.instance
+      final created = await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
           .collection('pets')
@@ -222,6 +254,9 @@ class _MainPageState extends State<MainPage> {
       if (!mounted) return;
 
       setState(() {
+        revision++;
+        selectedId = created.id;
+        remember(user.uid, created.id);
         name.clear();
         breed.clear();
         details.clear();
@@ -349,10 +384,9 @@ class _MainPageState extends State<MainPage> {
               home(),
               profile(),
               if (page == 2)
-                const MissingPetsPage()
+                MissingPetsPage(activeName: savedName)
               else
                 const SizedBox.shrink(),
-              if (mapOpened) const PetMapPage() else const SizedBox.shrink(),
             ],
           ),
         ),
@@ -360,10 +394,13 @@ class _MainPageState extends State<MainPage> {
     ),
     floatingActionButton: page == 0
         ? FloatingActionButton.extended(
-            onPressed: () {
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => const MyPetsPage()),
+            onPressed: () async {
+              final id = await Navigator.of(context).push<String>(
+                MaterialPageRoute(
+                  builder: (_) => MyPetsPage(selectedId: selectedId),
+                ),
               );
+              if (mounted) await loadHomePet(id);
             },
             icon: const Icon(Icons.pets),
             label: const Text('My Pets'),
@@ -374,7 +411,6 @@ class _MainPageState extends State<MainPage> {
       onDestinationSelected: (value) {
         setState(() {
           page = value;
-          if (value == 3) mapOpened = true;
         });
       },
       destinations: const [
@@ -392,11 +428,6 @@ class _MainPageState extends State<MainPage> {
           icon: Icon(Icons.search),
           selectedIcon: Icon(Icons.search),
           label: 'Missing Pets',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.map_outlined),
-          selectedIcon: Icon(Icons.map),
-          label: 'Map',
         ),
       ],
     ),
